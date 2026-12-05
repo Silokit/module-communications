@@ -1,115 +1,114 @@
 # silokit/module-communications: Communications
 
-> **Status: SCAFFOLD. Interfaces and implementation are not yet complete. Read the architecture and open decisions before contributing.**
+> **Status: IN DEVELOPMENT (adoption track T3.2, [D46](https://github.com/Silokit/docs/blob/main/decisions.md#d46)). The queue, sealing, worker and transport adapters are unit-tested; the PostgreSQL migration is written but has not run, and no real email or SMS provider has been tried. Not released.**
 
 | | |
 | --- | --- |
 | **Module ID** | `communications` (`$kit->extension('communications')`) |
 | **Composer** | `silokit/module-communications` |
 | **Platform** | Application Platform |
-| **Scheduled** | Gate 4 ([D33](https://github.com/Silokit/docs/blob/main/decisions.md#d33)) |
-| **Status** | SCAFFOLDED, 0.1.0-dev, not released |
+| **Scheduled** | Gate 4 ([D33](https://github.com/Silokit/docs/blob/main/decisions.md#d33)); built early on the adoption track ([D38](https://github.com/Silokit/docs/blob/main/decisions.md#d38) T3.2, [D46](https://github.com/Silokit/docs/blob/main/decisions.md#d46)) |
+| **Status** | IN DEVELOPMENT, 0.1.0-dev, not released |
 | **Owner** | TBD (`silokit-communications`) |
-| **Architecture** | [SK-ARCH-13 v13.0 Rev 3](https://github.com/Silokit/docs/blob/main/spec/sk-arch-13-r3-PROPOSED.md) §8.9, §12; this module approved by the BDFL on 3 Dec 2026 ([D37](https://github.com/Silokit/docs/blob/main/decisions.md#d37)) |
+| **Architecture** | [SK-ARCH-13 v13.0 Rev 3](https://github.com/Silokit/docs/blob/main/spec/sk-arch-13-r3-PROPOSED.md) §8.9, §12; this module approved by the BDFL on 3 Dec 2026 ([D37](https://github.com/Silokit/docs/blob/main/decisions.md#d37)); scope of this first version: contracts amendment v12.1.15 (D46) |
 
 ## 1. Purpose
 
-Send, schedule, track and govern outbound communications (email, SMS, WhatsApp, push, in-app, webhooks) through provider-neutral adapters, with consent and suppression checked at the moment of dispatch.
+Send a Silo's transactional and operational email and SMS (sign-in codes, receipts, order updates) through provider-neutral transports, with the recipient and content sealed at rest, a per-recipient daily cap, retries and expiry.
 
 ## 2. What this module must achieve
 
-- Outbound requests and durable delivery jobs
-- Provider routing and adapter selection
-- Scheduling, retries, rate limits and delivery windows
-- Idempotency and duplicate suppression
-- Provider callbacks, receipts and status reconciliation
-- Communication history and delivery evidence
-- Consent, preferences and suppression enforcement
-- Explicit category on every request: transactional, operational or marketing
+Built in this version (D46):
+
+- Durable message rows in the Silo database, and a worker operation any framework can drive
+- An explicit category on every request: transactional or operational; marketing is refused
+- Recipient and content sealed (XChaCha20-Poly1305, per-Silo key from the vault, rotatable); erased when the message closes
+- A masked recipient and a keyed fingerprint kept for history and the cap
+- Idempotent sends; retries with backoff (4, 8, 16, 32 minutes; given up after 5 attempts); expiry; a per-recipient, per-channel daily cap
+- Retention of closed records (default 90 days) and a purge operation
+
+Later (SK-ARCH-13 §8.9; not in this version):
+
+- Marketing, with consent, preferences and suppression enforced at dispatch
 - Templates: typed variables, locale variants, immutable published versions, non-executable
+- Provider callbacks, receipts and status reconciliation
+- WhatsApp, push, in-app and webhooks
+- Scheduling and delivery windows (with `module-workflow`)
 
 ## 3. Scope and ownership
 
-Delivery jobs, their states, templates and communication history.
+Message records, their lifecycle (`message`), per-Silo communication settings and the sealed parts.
 
 ## 4. Non-responsibilities
 
 - Inbound channels (`module-channels`, D31 C10)
 - The source business domains whose events trigger messages
-- Customer-facing wording and brand, which each app owns
+- Wording, language and brand of each message, which each app owns: it sends finished text
+- Choosing a provider: the adopter names one by DSN
 
 ## 5. Consumers
 
-`module-ecommerce` (receipts), `module-security` (alerts), `module-launch`, `module-gigs`, `module-backup` and observability alerts. Applications never import this module's classes: they reach it through Core
-(`$kit->extension('communications')`), and `silokit module install communications` adds it to their `composer.json`.
+Applications (sign-in codes, order updates), `module-ecommerce` (receipts), `module-security` (alerts). Applications never import this module's classes: they reach it through Core (`$kit->extension('communications')->messages`), and `silokit module install communications` adds it to their `composer.json`.
 
 ## 6. Dependencies
 
-- `silokit/module-core-contracts` (the only build-time dependency, D27)
-- Provider adapters
-- Domain events through the Outbox
+- `silokit/module-core-contracts` (the only build-time dependency, D27); `ext-sodium`
+- Suggested: `symfony/mailer` for email, `symfony/notifier` plus a texter bridge for SMS
 
-Dependencies between modules go through declared contracts, never another module's classes or
-tables (SK-ARCH-13 §20). The manifest declares no module dependencies yet.
+Dependencies between modules go through declared contracts, never another module's classes or tables (SK-ARCH-13 §20). The manifest declares no module dependencies.
 
 ## 7. Public contracts and capabilities
 
 | Capability | Contract | Status |
 | --- | --- | --- |
-| `communications.extension` | `SiloKit\Contracts\Module\Extension` (Registry entry: `CommunicationsExtension`) | Implemented (placeholder) |
-| The responsibilities in §2 | To be drafted in `Silokit/contracts`, then `module-core-contracts` | Proposed |
+| `communications.messages` | `SiloKit\Contracts\Communications\Messages` (operations `sendMessage`, `getMessage`, `setCommunicationSettings`; `deliverDue`, `purgeClosed` for the operator) | Implemented; unit and conformance tested |
+| Transports | `SiloKit\Contracts\Communications\MessageTransport`: `Transport\SymfonyMailerTransport`, `Transport\SymfonyTexterTransport`, `Transport\LogTransport` (development only) | Implemented; tested against stand-in providers only |
+
+Configuration (the `communications` section): `transports` per channel (`{type: mailer, from, provider?}`, `{type: texter, provider?}`, or in development `{type: log, path}`) and `sealing_key_id`; at runtime, from the environment or `vault://communications`, never `silokit.yaml`: `secrets.sealing` (key id ⇒ secret of at least 32 bytes; earlier keys still open older messages), `secrets.fingerprint` (at least 32 bytes) and `secrets.dsn.email` / `secrets.dsn.sms`.
 
 ## 8. Events
 
-Consumes domain events (for example order placed). Proposed publishes: `communication.dispatched`, `communication.delivered`, `communication.failed`. Every event is versioned, carries Silo and correlation context, goes through the
-Outbox and never carries secrets (SK-ARCH-13 §13).
+Publishes `MessageSent.v1` and `MessageClosed.v1` (status given_up, expired, suppressed or dropped) through the Outbox: ids, channel, category, purpose and subject reference only. Never a recipient, masked or not, nor content. No event at queue time.
 
 ## 9. Security and isolation
 
-Marketing can never be sent as transactional. Templates cannot execute code or reach secrets; output is escaped by default. Provider callbacks are signature-checked.
+- Policy: `SEND` on `message` (attributes channel, category, purpose), `READ`; `DELIVER` and `PURGE` for the worker's operator; `CONFIGURE` on `communication_settings`.
+- Audit: sends, give-ups, drops, cap suppressions and settings changes; never a recipient or content. Successful deliveries are recorded on the message, not audited one by one.
+- No provider call ever runs inside a unit of work (Core may retry one); a provider's error text is replaced, so it cannot carry the recipient.
+- The request hash used for idempotency is keyed (HMAC), so it reveals nothing about a code or a recipient.
+- The `log` transport writes content to a file: the module refuses it outside development (the rule refuses it in production; staging is refused too).
 
-Deny by default: every action passes Core Policy and is audited. Never Raw: no raw database, HTTP,
-shell or environment access outside approved adapters; Sniffer Dog's install scan enforces this.
-The manifest grants **no** database, network, secret or Policy-action permissions yet; widen it only
-together with the code and tests that need it.
+The manifest grants database access through Core, the five Policy actions above and `vault://communications`. It declares **no network hosts**: they depend on the DSN the adopter chooses, so the bundle or the adopter declares them (open item below).
 
 ## 10. Persistence and lifecycle
 
-Jobs, templates and history in the Silo database. Migrations only add; Core runs them (D31 C5). Every business table carries
-`silo_id` and is protected with `silokit_protect_table()`.
+Silo migration `0001_messages`: `communication_messages`, `communication_settings`, `communication_requests`, each carrying `silo_id` and protected with `silokit_protect_table()`. Its checks and trigger enforce the lifecycle (`queued → sending → sent | retrying | given_up | dropped`, `retrying → sending | expired | dropped`, `queued → suppressed | expired | dropped`), that a closed message has no sealed part and an open one has, that identity and the sealing key id never change, that a recipient is only ever erased, and that attempts only grow. Migrations only add; Core runs them.
 
 ## 11. Testing and conformance
 
-All of SK-ARCH-13 §22.4: opt-out stops delivery, retries never bypass consent, provider acceptance is not delivery, template variables are validated and escaped.
-
-Each module needs unit, integration (PostgreSQL), contract/conformance, failure-mode and
-Silo-isolation tests (SK-ARCH-13 §22.2). Adapters must pass the canonical conformance suite (§22.6).
+```bash
+COMPOSER=composer.local.json composer install   # path repos to ../module-core-contracts and ../module-core
+git clone https://github.com/Silokit/contracts .contracts && git -C .contracts checkout "$(jq -r .commit contracts.lock.json)"
+composer test
+SILOKIT_TEST_PG_DSN='pgsql:host=localhost;port=5432;dbname=postgres' SILOKIT_TEST_PG_USER=... composer test   # with PostgreSQL
+```
 
 ## 12. Development status
 
-- **Exists:** the Registry entry (`src/Communications/CommunicationsExtension.php`), a least-privilege manifest
-  (`silokit-module.json`), a unit test that the extension and manifest names match, a conformance
-  test that validates the manifest against contracts 0.2.0, and CI.
-- **Missing:** everything in §2. Nothing in §2 is built.
-- **Verified:** `composer test` passes; Core's Registry accepts the module.
+- **Built and tested (unit and conformance, 48 tests):** `MessageQueue` (contracts `Messages`) with rules communications.recipient, sealing, queue, marketing, cap (per recipient and channel, UTC day, retries not counted), expiry, retry (backoff and give-up), retention (sealed part erased on close; purge), transport (no call inside a unit of work; missing transport is a failed attempt), audit and idempotency; recovery of a message left `sending` by a dead worker after a 10-minute lease; `Sealer` (binding to the message fields and Silo, key rotation, retired keys drop); the three transport adapters against stand-in Symfony transports; `CommunicationsModule` configuration checks. A conformance test checks that the migration's trigger allows exactly lifecycle `message`, that the queue makes only those moves, and that every message and event it emits validates against the pinned contracts. 18 mutations of the queue's rules are all caught.
+- **Written, not yet run:** Silo migration `0001_messages` and `Postgres\PgMessageRecords`, with `tests/Integration/CommunicationsPgTest` (isolation between Silos, the bytea and timestamp round trip, cap, retry and purge in the database, the trigger's refusals). It skips without PostgreSQL.
+- **Not tried:** any real email or SMS provider.
+- **Not built:** PERSON erasure (rule communications.erasure; Core's PERSON erasure is not built); scheduling the worker and purge (`module-workflow`; until then the operator or the framework integration calls them); everything under "Later" in §2.
 
 ## 13. Where to start
 
-1. Read this README, `docs/architecture.md` and SK-ARCH-13 §8.9, §12.
-2. Draft the communication request schema with its required category
-3. Draft the template schema
-4. Write consent and suppression tests before any adapter
-5. Add Silo-isolation and Policy tests before any feature code.
-6. Open an ADR in `docs/decisions/` before changing a boundary above.
-
-```bash
-COMPOSER=composer.local.json composer install   # path repos to ../module-core-contracts and ../module-core
-git clone https://github.com/Silokit/contracts .contracts && git -C .contracts checkout v0.2.0
-composer test
-```
+1. Read this README, `docs/architecture.md`, contracts amendment v12.1.15 and SK-ARCH-13 §8.9, §12.
+2. `src/Communications/MessageQueue.php` is the service; `database/migrations/silo/0001_messages.sql` the rules again in the database.
+3. Open an ADR in `docs/decisions/` before changing a boundary above.
 
 ## 14. Open decisions
 
+- How a bundle declares the network hosts of the providers an adopter chooses
 - First providers per channel in South Africa
-- Template language choice (must be non-executable)
-- Every interface below is proposed until it is approved in `Silokit/contracts`.
+- Consent and suppression design before marketing
+- Template language (must be non-executable)

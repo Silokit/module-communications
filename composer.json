@@ -1,6 +1,6 @@
 {
     "name": "silokit/module-communications",
-    "description": "SiloKit Communications (Application Platform, Gate 4; SK-ARCH-13): Outbound delivery, consent and suppression at dispatch, typed non-executable templates. Skeleton only.",
+    "description": "SiloKit Communications (D46): a Silo's transactional and operational email and SMS, sealed at rest, queued, capped and retried. No real provider is tested yet.",
     "type": "library",
     "license": "proprietary",
     "keywords": [
@@ -23,12 +23,16 @@
     "prefer-stable": true,
     "require": {
         "php": "^8.2",
+        "ext-pdo": "*",
+        "ext-sodium": "*",
         "silokit/module-core-contracts": "^0.1@dev"
     },
     "require-dev": {
         "opis/json-schema": "^2.3",
         "phpunit/phpunit": "^11.5",
         "silokit/module-core": "^0.1@dev",
+        "symfony/mailer": "^7.1",
+        "symfony/notifier": "^7.1",
         "symfony/yaml": "^7.1"
     },
     "autoload": {
@@ -54,7 +58,12 @@
         },
         "silokit": {
             "module-type": "communications",
-            "contracts-version": "0.2.0"
+            "contracts-version": "0.2.0",
+            "provider": "SiloKit\\Communications\\CommunicationsModule"
         }
+    },
+    "suggest": {
+        "symfony/mailer": "Transport\\SymfonyMailerTransport (email; any mailer DSN)",
+        "symfony/notifier": "Transport\\SymfonyTexterTransport (sms; with a texter bridge such as symfony/twilio-notifier)"
     }
 }
