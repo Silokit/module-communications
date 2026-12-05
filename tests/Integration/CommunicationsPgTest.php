@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace SiloKit\Communications\Tests\Integration;
 
+use SiloKit\Contracts\Json\CanonicalJson;
 use SiloKit\Communications\MessageQueue;
 use SiloKit\Communications\Postgres\PgMessageRecords;
 use SiloKit\Communications\Sealer;
@@ -40,7 +41,8 @@ final class CommunicationsPgTest extends PgTestCase
         $app = Contexts::service('SILO-COMMS-A');
         $key = self::key();
         $m = $this->queue->send($app, self::sms(['expires_at' => '2026-12-04T11:00:00Z']), $key);
-        self::assertSame($m, $this->queue->send($app, self::sms(['expires_at' => '2026-12-04T11:00:00Z']), $key), 'replayed from communication_requests');
+        // JSON objects are unordered and jsonb reorders keys: a replay has the same members, in canonical order.
+        self::assertSame(CanonicalJson::encode($m), CanonicalJson::encode($this->queue->send($app, self::sms(['expires_at' => '2026-12-04T11:00:00Z']), $key)), 'replayed from communication_requests');
         $raw = self::$admin->query("SELECT encode(sealed, 'hex') AS s, recipient_masked FROM communication_messages WHERE message_id = '{$m['message_id']}'")->fetch();
         self::assertStringNotContainsString(bin2hex('821234589'), $raw['s']);
         self::assertSame('+27*******89', $raw['recipient_masked']);

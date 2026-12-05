@@ -2,6 +2,8 @@
 
 ## Unreleased (0.1.0-dev)
 
+- `CommunicationsPgTest` passes on local PostgreSQL 18 on 5 Dec 2026 (4 tests); a replay is compared in canonical JSON, since jsonb reorders keys.
+
 - **Outbound email and SMS, adoption track T3.2 (D46).** `CommunicationsModule` (provider,
   `$kit->extension('communications')->messages`), `MessageQueue` (contracts `Messages`), `Sealer`
   (XChaCha20-Poly1305, rotatable keys), transports `SymfonyMailerTransport`, `SymfonyTexterTransport` and
