@@ -2,6 +2,13 @@
 
 ## Unreleased (0.1.0-dev)
 
+- **A message's locale** (contracts communications 0.2.0, D50 L9, rule localization.messages). Contracts pinned at
+  `860f52d`; needs `silokit/module-core-contracts` `f5dd04b` or later. A send request may carry `locale`,
+  the canonical locale the application rendered the text in. It is recorded on the message unsealed, returned
+  on the message record, part of the idempotency request hash, and never changed. Silo migration
+  `0002_message_locale` adds the column, its check and a trigger that keeps it fixed. 52 unit and conformance
+  tests and the 4 PostgreSQL tests pass on 5 Dec 2026 (local PostgreSQL 18).
+
 - `CommunicationsPgTest` passes on local PostgreSQL 18 on 5 Dec 2026 (4 tests); a replay is compared in canonical JSON, since jsonb reorders keys.
 
 - **Outbound email and SMS, adoption track T3.2 (D46).** `CommunicationsModule` (provider,

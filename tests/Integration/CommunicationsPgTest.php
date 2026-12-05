@@ -100,15 +100,19 @@ final class CommunicationsPgTest extends PgTestCase
     public function testTheDatabaseRefusesWhatTheRulesForbid(): void
     {
         $app = Contexts::service('SILO-COMMS-E');
-        $m = $this->queue->send($app, self::sms(), self::key());
+        $m = $this->queue->send($app, self::sms(['locale' => 'zu-ZA']), self::key());
         $id = $m['message_id'];
+        self::assertSame('zu-ZA', $m['locale'], 'stored and read back (Silo migration 0002)');
+        self::assertSame('zu-ZA', self::$admin->query("SELECT locale FROM communication_messages WHERE message_id = '{$id}'")->fetchColumn());
         foreach (["UPDATE communication_messages SET purpose = 'other' WHERE message_id = ?",
             "UPDATE communication_messages SET recipient_fingerprint = 'hmac-sha256:" . str_repeat('0', 64) . "' WHERE message_id = ?",
             "UPDATE communication_messages SET sealed = '\\x00' WHERE message_id = ?",
             "UPDATE communication_messages SET status = 'sent', sent_at = now(), closed_at = now(), provider = 'x', sealed = NULL WHERE message_id = ?",
             "UPDATE communication_messages SET status = 'given_up', closed_at = now() WHERE message_id = ?",
             "UPDATE communication_messages SET status = 'expired', closed_at = now() WHERE message_id = ?",
-            "UPDATE communication_messages SET status = 'retrying' WHERE message_id = ?"] as $sql) {
+            "UPDATE communication_messages SET status = 'retrying' WHERE message_id = ?",
+            "UPDATE communication_messages SET locale = 'en' WHERE message_id = ?",
+            "UPDATE communication_messages SET locale = 'en-za' WHERE message_id = ?"] as $sql) {
             try {
                 self::$admin->prepare($sql)->execute([$id]);
                 self::fail("accepted: {$sql}");

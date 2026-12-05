@@ -94,6 +94,9 @@ final class SendTest extends QueueTestCase
         yield 'offset timestamp' => [self::email(['expires_at' => '2026-12-04T12:00:00+02:00'])];
         yield 'expires in the past' => [self::email(['expires_at' => '2026-12-04T09:59:59Z'])];
         yield 'bad subject ref' => [self::sms(['subject_ref' => ['ref_type' => 'Order', 'ref_id' => '1']])];
+        yield 'non-canonical locale' => [self::sms(['locale' => 'zu-za'])];
+        yield 'locale with an extension' => [self::sms(['locale' => 'en-US-u-ca-buddhist'])];
+        yield 'locale not a string' => [self::sms(['locale' => ['zu']])];
     }
 
     /** @param array<string, mixed> $request */
@@ -123,6 +126,17 @@ final class SendTest extends QueueTestCase
         }
         self::assertSame([], $this->records->rows);
         self::assertSame([], $this->records->requests);
+    }
+
+    public function testTheLocaleTheTextWasRenderedInIsRecordedUnsealed(): void
+    {
+        $m = $this->queue->send($this->app, self::sms(['locale' => 'zu-ZA']), self::key());
+        self::assertSame('zu-ZA', $m['locale']);
+        self::assertSame('zu-ZA', $this->row($m)['locale']);
+        self::assertSame('zu-ZA', $this->queue->message($this->app, \SiloKit\Contracts\Identifier\Id::of(\SiloKit\Contracts\Identifier\IdType::Message, $m['message_id']))['locale']);
+
+        self::assertNull($this->queue->send($this->app, self::sms(), self::key())['locale'], 'optional: null when not given');
+        self::assertNull($this->queue->send($this->app, self::sms(['locale' => null]), self::key())['locale']);
     }
 
     public function testAnSmsIsMaskedAndCarriesItsSubjectAndExpiry(): void

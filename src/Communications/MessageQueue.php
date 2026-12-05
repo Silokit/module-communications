@@ -15,6 +15,7 @@ use SiloKit\Contracts\Context\SiloContext;
 use SiloKit\Contracts\Database\SiloWork;
 use SiloKit\Contracts\Database\WorkTransaction;
 use SiloKit\Contracts\Error\ContractViolation;
+use SiloKit\Contracts\Localization\LocaleRules;
 use SiloKit\Contracts\Error\ErrorCode;
 use SiloKit\Contracts\Error\SiloKitException;
 use SiloKit\Contracts\Event\EventEnvelope;
@@ -42,7 +43,7 @@ use SiloKit\Contracts\Time\Timestamp;
 final class MessageQueue implements Messages
 {
     private const PRODUCER = 'module-communications';
-    private const FIELDS = ['channel', 'category', 'purpose', 'recipient', 'content', 'subject_ref', 'expires_at'];
+    private const FIELDS = ['channel', 'category', 'purpose', 'recipient', 'content', 'subject_ref', 'expires_at', 'locale'];
     public const LEASE_SECONDS = 600;
 
     /** @var array<string, MessageTransport> channel => transport */
@@ -85,7 +86,7 @@ final class MessageQueue implements Messages
                 'recipient_fingerprint' => $recipient->fingerprint($this->fingerprintKey), 'subject_ref' => $request['subject_ref'],
                 'expires_at' => $request['expires_at'], 'status' => 'queued', 'attempts' => 0, 'provider' => null, 'provider_message_id' => null,
                 'created_at' => $this->clock->now()->toString(), 'next_attempt_at' => null, 'sent_at' => null, 'closed_at' => null,
-                'key_id' => $this->sealer->keyId(), 'admitted_at' => null, 'claimed_at' => null,
+                'key_id' => $this->sealer->keyId(), 'admitted_at' => null, 'claimed_at' => null, 'locale' => $request['locale'],
             ];
             $row['sealed'] = $this->sealer->seal($row, $recipient, $request['content']);
             $this->records->insert($tx, $row);
@@ -308,7 +309,7 @@ final class MessageQueue implements Messages
     private function sendRequest(#[\SensitiveParameter] array $r): array
     {
         if (array_diff(array_keys($r), self::FIELDS) !== []) {
-            throw ContractViolation::validation('A send request is {channel, category, purpose, recipient, content, subject_ref, expires_at}.');
+            throw ContractViolation::validation('A send request is {channel, category, purpose, recipient, content, subject_ref, expires_at, locale}.');
         }
         $channel = $r['channel'] ?? null;
         if (!\in_array($channel, ['email', 'sms'], true)) {
@@ -343,8 +344,14 @@ final class MessageQueue implements Messages
             $expires = $at->toString();
         }
 
+        // The locale the application rendered the text in (rule localization.messages): canonical, not sealed.
+        $locale = $r['locale'] ?? null;
+        if ($locale !== null && (!\is_string($locale) || LocaleRules::canonical($locale) !== $locale)) {
+            throw ContractViolation::validation('A message locale is a canonical locale, language[-Script][-REGION], or null.');
+        }
+
         return [['channel' => $channel, 'category' => $r['category'], 'purpose' => $r['purpose'], 'content' => $content, 'subject_ref' => $subject,
-            'expires_at' => $expires], $recipient];
+            'expires_at' => $expires, 'locale' => $locale], $recipient];
     }
 
     /** @return array<string, mixed> contracts communications/message */

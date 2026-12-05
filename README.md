@@ -82,7 +82,7 @@ The manifest grants database access through Core, the five Policy actions above 
 
 ## 10. Persistence and lifecycle
 
-Silo migration `0001_messages`: `communication_messages`, `communication_settings`, `communication_requests`, each carrying `silo_id` and protected with `silokit_protect_table()`. Its checks and trigger enforce the lifecycle (`queued → sending → sent | retrying | given_up | dropped`, `retrying → sending | expired | dropped`, `queued → suppressed | expired | dropped`), that a closed message has no sealed part and an open one has, that identity and the sealing key id never change, that a recipient is only ever erased, and that attempts only grow. Migrations only add; Core runs them.
+Silo migration `0001_messages`: `communication_messages`, `communication_settings`, `communication_requests`, each carrying `silo_id` and protected with `silokit_protect_table()`. Its checks and trigger enforce the lifecycle (`queued → sending → sent | retrying | given_up | dropped`, `retrying → sending | expired | dropped`, `queued → suppressed | expired | dropped`), that a closed message has no sealed part and an open one has, that identity and the sealing key id never change, that a recipient is only ever erased, and that attempts only grow. Migrations only add; Core runs them. Silo migration `0002_message_locale` adds `locale` (canonical, nullable, fixed once queued).
 
 ## 11. Testing and conformance
 
@@ -96,7 +96,7 @@ SILOKIT_TEST_PG_DSN='pgsql:host=localhost;port=5432;dbname=postgres' SILOKIT_TES
 ## 12. Development status
 
 - **Built and tested (unit and conformance, 48 tests):** `MessageQueue` (contracts `Messages`) with rules communications.recipient, sealing, queue, marketing, cap (per recipient and channel, UTC day, retries not counted), expiry, retry (backoff and give-up), retention (sealed part erased on close; purge), transport (no call inside a unit of work; missing transport is a failed attempt), audit and idempotency; recovery of a message left `sending` by a dead worker after a 10-minute lease; `Sealer` (binding to the message fields and Silo, key rotation, retired keys drop); the three transport adapters against stand-in Symfony transports; `CommunicationsModule` configuration checks. A conformance test checks that the migration's trigger allows exactly lifecycle `message`, that the queue makes only those moves, and that every message and event it emits validates against the pinned contracts. 18 mutations of the queue's rules are all caught.
-- **Integration-tested on local PostgreSQL 18 on 5 Dec 2026 (4 tests):** Silo migration `0001_messages` and `Postgres\PgMessageRecords`, with `tests/Integration/CommunicationsPgTest` (isolation between Silos, the bytea and timestamp round trip, cap, retry and purge in the database, the trigger's refusals). It skips without PostgreSQL.
+- **Integration-tested on local PostgreSQL 18 on 5 Dec 2026 (4 tests):** Silo migrations `0001_messages` and `0002_message_locale` and `Postgres\PgMessageRecords`, with `tests/Integration/CommunicationsPgTest` (isolation between Silos, the bytea and timestamp round trip, cap, retry and purge in the database, the trigger's refusals). It skips without PostgreSQL.
 - **Not tried:** any real email or SMS provider.
 - **Not built:** PERSON erasure (rule communications.erasure; Core's PERSON erasure is not built); scheduling the worker and purge (`module-workflow`; until then the operator or the framework integration calls them); everything under "Later" in §2.
 

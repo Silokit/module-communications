@@ -21,7 +21,7 @@ final class PgMessageRecords implements MessageRecords
 {
     private const COLUMNS = 'message_id, silo_id, channel, category, purpose, recipient_masked, recipient_fingerprint, subject_ref_type,
         subject_ref_id, expires_at, status, attempts, provider, provider_message_id, created_at, next_attempt_at, sent_at, closed_at,
-        key_id, sealed, admitted_at, claimed_at';
+        key_id, sealed, admitted_at, claimed_at, locale';
     private const UPDATABLE = ['status', 'attempts', 'admitted_at', 'claimed_at', 'next_attempt_at', 'sent_at', 'closed_at', 'provider',
         'provider_message_id', 'sealed'];
 
@@ -34,11 +34,11 @@ final class PgMessageRecords implements MessageRecords
     public function insert(WorkTransaction $tx, array $row): void
     {
         $q = $tx->connection()->prepare('INSERT INTO communication_messages (message_id, channel, category, purpose, recipient_masked,
-                recipient_fingerprint, subject_ref_type, subject_ref_id, expires_at, created_at, key_id, sealed)
-            VALUES (:id, :channel, :category, :purpose, :masked, :fingerprint, :ref_type, :ref_id, :expires, :created, :key_id, :sealed)');
+                recipient_fingerprint, subject_ref_type, subject_ref_id, expires_at, created_at, key_id, sealed, locale)
+            VALUES (:id, :channel, :category, :purpose, :masked, :fingerprint, :ref_type, :ref_id, :expires, :created, :key_id, :sealed, :locale)');
         foreach (['id' => $row['message_id'], 'channel' => $row['channel'], 'category' => $row['category'], 'purpose' => $row['purpose'],
             'masked' => $row['recipient_masked'], 'fingerprint' => $row['recipient_fingerprint'], 'ref_type' => $row['subject_ref']['ref_type'] ?? null,
-            'ref_id' => $row['subject_ref']['ref_id'] ?? null, 'expires' => $row['expires_at'], 'created' => $row['created_at'], 'key_id' => $row['key_id']] as $k => $v) {
+            'ref_id' => $row['subject_ref']['ref_id'] ?? null, 'expires' => $row['expires_at'], 'created' => $row['created_at'], 'key_id' => $row['key_id'], 'locale' => $row['locale'] ?? null] as $k => $v) {
             $q->bindValue($k, $v);
         }
         $q->bindValue('sealed', $row['sealed'], \PDO::PARAM_LOB);
@@ -152,6 +152,7 @@ final class PgMessageRecords implements MessageRecords
             'provider_message_id' => $r['provider_message_id'], 'created_at' => $ts($r['created_at']), 'next_attempt_at' => $ts($r['next_attempt_at']),
             'sent_at' => $ts($r['sent_at']), 'closed_at' => $ts($r['closed_at']),
             'key_id' => $r['key_id'], 'sealed' => \is_string($sealed) ? $sealed : null, 'admitted_at' => $ts($r['admitted_at']), 'claimed_at' => $ts($r['claimed_at']),
+            'locale' => $r['locale'],
         ];
     }
 }
