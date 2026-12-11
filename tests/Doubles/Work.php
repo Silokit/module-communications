@@ -11,6 +11,7 @@ use SiloKit\Contracts\Database\SiloWork;
 use SiloKit\Contracts\Database\WorkTransaction;
 use SiloKit\Contracts\Event\EventEnvelope;
 use SiloKit\Contracts\Event\Outbox;
+use SiloKit\Contracts\Idempotency\IdempotencyKey;
 use SiloKit\Contracts\Policy\Effect;
 
 /**
@@ -90,5 +91,10 @@ final class Work implements SiloWork
     public function eventTypes(): array
     {
         return array_map(static fn (EventEnvelope $e): string => $e->type, $this->events);
+    }
+
+    public function runIdempotent(SiloContext $context, string $operation, IdempotencyKey $key, array|\stdClass $request, callable $work): array
+    {
+        throw new \LogicException('Not used by this module (D55).');
     }
 }
