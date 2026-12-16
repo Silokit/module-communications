@@ -2,6 +2,15 @@
 
 ## Unreleased (0.1.0-dev)
 
+- **WhatsApp out** (D60 W6–W8, contracts communications 0.3.0, pinned at `c17eba3`; needs
+  `silokit/module-core-contracts` `bfbf9f5` or later). Channel `whatsapp` with `connection_id`; the window and
+  templates checked through `module-channels`' `Conversations` at send and before delivery; Meta Cloud API and
+  Twilio adapters (`Transport\WhatsApp\*`, ext-curl); numbered text recorded as `rendered_as`; permanent
+  refusals give up at once (any channel, `TransportFailure::$permanent`); `MessageQueue` implements
+  `DeliveryFailures`. Silo migration `0001_messages` is edited once, before any release, so that channels are a
+  lookup table (D61, the D49/D57 pattern); `0003_whatsapp` adds the channel, columns, checks and guard. Manifest:
+  network hosts `api.twilio.com`, `graph.facebook.com`; capability `communications.delivery_failures`.
+
 - **A message's locale** (contracts communications 0.2.0, D50 L9, rule localization.messages). Contracts pinned at
   `860f52d`; needs `silokit/module-core-contracts` `f5dd04b` or later. A send request may carry `locale`,
   the canonical locale the application rendered the text in. It is recorded on the message unsealed, returned

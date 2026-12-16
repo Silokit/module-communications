@@ -7,10 +7,17 @@
 --   * admitted_at marks the first claim, which the daily cap counts (communications.cap).
 -- Migrations only add.
 
+-- Channels are a lookup table, not a CHECK (D61, the D49 and D57 pattern): a channel the contracts add is one
+-- INSERT in a later migration; none is changed or removed. Global, the same in every Silo, and readable only.
+CREATE TABLE communication_channels (
+    channel text PRIMARY KEY CHECK (channel ~ '^[a-z][a-z0-9_]{1,31}$')
+);
+INSERT INTO communication_channels (channel) VALUES ('email'), ('sms');
+
 CREATE TABLE communication_messages (
     silo_id               text        NOT NULL DEFAULT silokit_current_silo(),
     message_id            text        PRIMARY KEY CHECK (message_id ~ '^msg_[0-9A-HJKMNP-TV-Z]{26}$'),
-    channel               text        NOT NULL CHECK (channel IN ('email', 'sms')),
+    channel               text        NOT NULL REFERENCES communication_channels (channel),
     category              text        NOT NULL CHECK (category IN ('transactional', 'operational')),
     purpose               text        NOT NULL CHECK (purpose ~ '^[a-z][a-z0-9_]{1,63}$'),
     recipient_masked      text        NOT NULL CHECK (char_length(recipient_masked) BETWEEN 1 AND 64),

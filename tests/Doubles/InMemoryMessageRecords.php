@@ -48,7 +48,30 @@ final class InMemoryMessageRecords implements MessageRecords
 
     public function byId(WorkTransaction $tx, string $messageId): ?array
     {
-        return $this->rows[$messageId] ?? null;
+        return isset($this->rows[$messageId]) ? self::shaped($this->rows[$messageId]) : null;
+    }
+
+    public function byProviderMessageId(WorkTransaction $tx, string $provider, string $providerMessageId): ?array
+    {
+        foreach ($this->rows as $r) {
+            if ($r['provider'] === $provider && $r['provider_message_id'] === $providerMessageId) {
+                return self::shaped($r);
+            }
+        }
+
+        return null;
+    }
+
+    /** As PgMessageRecords reads it: the delivery error columns become one field. */
+    private static function shaped(array $r): array
+    {
+        $r += ['connection_id' => null, 'rendered_as' => null, 'delivery_error' => null];
+        if (($r['delivery_error_code'] ?? null) !== null) {
+            $r['delivery_error'] = ['code' => $r['delivery_error_code'], 'failed_at' => $r['delivery_failed_at']];
+        }
+        unset($r['delivery_error_code'], $r['delivery_failed_at']);
+
+        return $r;
     }
 
     public function nextDue(WorkTransaction $tx, Timestamp $now, Timestamp $staleBefore): ?array
@@ -58,7 +81,7 @@ final class InMemoryMessageRecords implements MessageRecords
             || ($r['status'] === 'sending' && Timestamp::parse($r['claimed_at'])->value < $staleBefore->value));
         uasort($due, static fn (array $a, array $b): int => [$a['next_attempt_at'] ?? $a['created_at'], $a['message_id']] <=> [$b['next_attempt_at'] ?? $b['created_at'], $b['message_id']]);
 
-        return $due === [] ? null : reset($due);
+        return $due === [] ? null : self::shaped(reset($due));
     }
 
     public function admitted(WorkTransaction $tx, string $fingerprint, string $channel, Timestamp $from, Timestamp $to): int

@@ -10,11 +10,19 @@
             "id": "communications.messages",
             "extension_contract": "SiloKit\\Contracts\\Communications\\Messages",
             "extension_contract_version": "0.1.0"
+        },
+        {
+            "id": "communications.delivery_failures",
+            "extension_contract": "SiloKit\\Contracts\\Communications\\DeliveryFailures",
+            "extension_contract_version": "0.1.0"
         }
     ],
     "permissions": {
         "database": "via_core_repositories",
-        "network_hosts": [],
+        "network_hosts": [
+            "api.twilio.com",
+            "graph.facebook.com"
+        ],
         "secrets": [
             "vault://communications"
         ],

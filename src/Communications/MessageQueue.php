@@ -5,12 +5,16 @@ declare(strict_types=1);
 namespace SiloKit\Communications;
 
 use SiloKit\Contracts\Audit\AuditResult;
+use SiloKit\Contracts\Channels\Conversations;
+use SiloKit\Contracts\Communications\DeliveryFailures;
 use SiloKit\Contracts\Communications\CommunicationRules;
 use SiloKit\Contracts\Communications\Messages;
 use SiloKit\Contracts\Communications\MessageTransport;
 use SiloKit\Contracts\Communications\OutboundMessage;
 use SiloKit\Contracts\Communications\Recipient;
 use SiloKit\Contracts\Communications\TransportFailure;
+use SiloKit\Contracts\Communications\WhatsAppRules;
+use SiloKit\Contracts\Communications\WhatsAppTransport;
 use SiloKit\Contracts\Context\SiloContext;
 use SiloKit\Contracts\Database\SiloWork;
 use SiloKit\Contracts\Database\WorkTransaction;
@@ -30,7 +34,7 @@ use SiloKit\Contracts\Time\Clock;
 use SiloKit\Contracts\Time\Timestamp;
 
 /**
- * A Silo's outbound email and SMS (contracts Messages; D46; rules communications.*).
+ * A Silo's outbound email, SMS and WhatsApp (contracts Messages; D46, D60; rules communications.*).
  *
  * send() seals and queues in one unit of work and never calls a provider. deliverDue() is the worker:
  * it claims a message in one unit of work (expiry, the daily cap), opens and sends it outside any unit
@@ -39,17 +43,28 @@ use SiloKit\Contracts\Time\Timestamp;
  * Policy: SEND and READ on `message`; DELIVER and PURGE on `message` for the worker's operator;
  * CONFIGURE on `communication_settings`. Nothing this class audits, throws or publishes carries a
  * recipient or content (rule communications.audit); only the message record keeps the masked recipient.
+ *
+ * WhatsApp (D60 W6–W8): a message names the connection that sends it. module-channels (Conversations) holds the
+ * connection, its templates and the 24-hour window; they are checked when the message is queued and again just
+ * before the provider call, and a window that closed meanwhile gives the message up. A failure the provider
+ * reports later is recorded on the sent message (DeliveryFailures, called by module-channels).
  */
-final class MessageQueue implements Messages
+final class MessageQueue implements Messages, DeliveryFailures
 {
     private const PRODUCER = 'module-communications';
-    private const FIELDS = ['channel', 'category', 'purpose', 'recipient', 'content', 'subject_ref', 'expires_at', 'locale'];
+    private const FIELDS = ['channel', 'category', 'purpose', 'recipient', 'content', 'subject_ref', 'expires_at', 'locale', 'connection_id'];
     public const LEASE_SECONDS = 600;
 
     /** @var array<string, MessageTransport> channel => transport */
     private array $transports = [];
+    /** @var array<string, WhatsAppTransport> provider => transport */
+    private array $whatsApp = [];
 
-    /** @param iterable<MessageTransport> $transports */
+    /**
+     * @param iterable<MessageTransport> $transports
+     * @param iterable<WhatsAppTransport> $whatsAppTransports
+     * @param (\Closure(): ?Conversations)|null $conversations module-channels, looked up when first needed
+     */
     public function __construct(
         private readonly SiloWork $work,
         private readonly Authorization $authorization,
@@ -58,12 +73,17 @@ final class MessageQueue implements Messages
         private readonly Sealer $sealer,
         #[\SensitiveParameter] private readonly string $fingerprintKey,
         iterable $transports,
+        iterable $whatsAppTransports = [],
+        private readonly ?\Closure $conversations = null,
     ) {
         if (\strlen($fingerprintKey) < 32) {
             throw new \InvalidArgumentException('The fingerprint key has at least 32 bytes.');
         }
         foreach ($transports as $t) {
             $this->transports[$t->channel()] = $t;
+        }
+        foreach ($whatsAppTransports as $t) {
+            $this->whatsApp[$t->provider()] = $t;
         }
     }
 
@@ -72,6 +92,28 @@ final class MessageQueue implements Messages
         [$request, $recipient] = $this->sendRequest($request);
         // Keyed, so the stored hash reveals nothing about a code or a recipient.
         $requestHash = 'sha256:' . hash_hmac('sha256', CanonicalJson::encode(['request' => $request, 'recipient' => $recipient->value()]), $this->fingerprintKey);
+        if ($request['channel'] === 'whatsapp') {
+            // Replay and Policy first, so only a caller allowed to send learns whether a window is open; then the
+            // window and the templates, which are module-channels' units of work and cannot run inside this one.
+            $replay = $this->work->run($context, function (WorkTransaction $tx) use ($context, $request, $key, $requestHash): ?array {
+                $this->records->lock($tx, 'sendMessage:' . $context->principal->id()->value . ':' . $key->hash());
+                $replay = $this->replay($tx, $context, 'sendMessage', $key, $requestHash);
+                if ($replay === null) {
+                    $this->authorization->authorize(new PolicyRequest($context, 'SEND', 'message', null,
+                        ['channel' => $request['channel'], 'category' => $request['category'], 'purpose' => $request['purpose']]), sensitive: true);
+                }
+
+                return $replay;
+            });
+            if ($replay !== null) {
+                return $replay;
+            }
+            $conversations = $this->conversations() ?? throw ContractViolation::validation('WhatsApp needs module-channels.');
+            $connectionId = Id::of(IdType::Connection, $request['connection_id']);
+            $conversations->sendingConnection($context, $connectionId);
+            WhatsAppRules::assertSendable($request['content'], $conversations->lastInboundAt($context, $connectionId, $recipient),
+                $this->clock->now()->toString(), $conversations->templates($context, $connectionId));
+        }
 
         return $this->work->run($context, function (WorkTransaction $tx) use ($context, $request, $recipient, $key, $requestHash): array {
             $this->records->lock($tx, 'sendMessage:' . $context->principal->id()->value . ':' . $key->hash());
@@ -87,6 +129,7 @@ final class MessageQueue implements Messages
                 'expires_at' => $request['expires_at'], 'status' => 'queued', 'attempts' => 0, 'provider' => null, 'provider_message_id' => null,
                 'created_at' => $this->clock->now()->toString(), 'next_attempt_at' => null, 'sent_at' => null, 'closed_at' => null,
                 'key_id' => $this->sealer->keyId(), 'admitted_at' => null, 'claimed_at' => null, 'locale' => $request['locale'],
+                'connection_id' => $request['connection_id'] ?? null, 'rendered_as' => null, 'delivery_error' => null,
             ];
             $row['sealed'] = $this->sealer->seal($row, $recipient, $request['content']);
             $this->records->insert($tx, $row);
@@ -222,27 +265,120 @@ final class MessageQueue implements Messages
             return;
         }
         [$recipient, $content] = $opened;
+        $renderedAs = null;
         try {
-            $transport = $this->transports[$row['channel']] ?? throw new TransportFailure("No {$row['channel']} transport is configured.");
-            $providerId = $transport->send(new OutboundMessage(Id::of(IdType::Message, $row['message_id']), $recipient, $row['purpose'], $content));
+            if ($row['channel'] === 'whatsapp') {
+                [$provider, $providerId, $renderedAs] = $this->sendWhatsApp($context, $row, $recipient, $content);
+            } else {
+                $transport = $this->transports[$row['channel']] ?? throw new TransportFailure("No {$row['channel']} transport is configured.");
+                $provider = $transport->provider();
+                $providerId = $transport->send(new OutboundMessage(Id::of(IdType::Message, $row['message_id']), $recipient, $row['purpose'], $content));
+            }
         } catch (TransportFailure $e) {
             $why = str_replace($recipient->value(), $recipient->masked(), $e->getMessage()); // a transport should never, but just in case
-            $this->work->run($context, fn (WorkTransaction $tx) => $this->failed($tx, $context, $this->records->byId($tx, $row['message_id']), mb_substr($why, 0, 300)));
+            $why = mb_substr($why . ($e->providerCode !== null ? " (provider code {$e->providerCode})" : ''), 0, 300);
+            $this->work->run($context, function (WorkTransaction $tx) use ($context, $row, $e, $why): void {
+                $current = $this->records->byId($tx, $row['message_id']);
+                if ($current === null || $current['status'] !== 'sending') {
+                    return;
+                }
+                $e->permanent ? $this->close($tx, $context, $current, 'given_up', $why) : $this->failed($tx, $context, $current, $why);
+            });
+
+            return;
+        } catch (WindowClosed $e) {
+            $this->work->run($context, function (WorkTransaction $tx) use ($context, $row, $e): void {
+                $current = $this->records->byId($tx, $row['message_id']);
+                if ($current !== null && $current['status'] === 'sending') {
+                    $this->close($tx, $context, $current, 'given_up', $e->getMessage());
+                }
+            });
 
             return;
         }
-        $this->work->run($context, function (WorkTransaction $tx) use ($context, $row, $transport, $providerId): void {
+        $this->work->run($context, function (WorkTransaction $tx) use ($context, $row, $provider, $providerId, $renderedAs): void {
             $current = $this->records->byId($tx, $row['message_id']);
             if ($current === null || $current['status'] !== 'sending') {
                 return;
             }
             $now = $this->clock->now()->toString();
-            $this->records->update($tx, $row['message_id'], ['status' => 'sent', 'provider' => $transport->provider(),
+            $changes = ['status' => 'sent', 'provider' => $provider,
                 'provider_message_id' => $providerId === null || $providerId === '' ? null : mb_substr($providerId, 0, 200),
-                'sent_at' => $now, 'closed_at' => $now, 'sealed' => null]);
+                'sent_at' => $now, 'closed_at' => $now, 'sealed' => null];
+            if ($renderedAs !== null) {
+                $changes['rendered_as'] = $renderedAs;
+            }
+            $this->records->update($tx, $row['message_id'], $changes);
             $sent = self::contract($this->records->byId($tx, $row['message_id']));
             $this->event($tx, $context, 'MessageSent', $sent, self::eventData($sent) + ['attempts' => $sent['attempts']]);
         });
+    }
+
+    /**
+     * Checks the connection, the window and the template again, then calls the provider (D60 W6, W7).
+     *
+     * @param array<string, mixed> $content
+     * @return array{0: string, 1: ?string, 2: string} provider, provider message id, rendered_as
+     * @throws TransportFailure|WindowClosed
+     */
+    private function sendWhatsApp(SiloContext $context, array $row, Recipient $recipient, #[\SensitiveParameter] array $content): array
+    {
+        $conversations = $this->conversations() ?? throw new TransportFailure('module-channels is not booted.');
+        $connectionId = Id::of(IdType::Connection, (string) $row['connection_id']);
+        try {
+            $connection = $conversations->sendingConnection($context, $connectionId);
+        } catch (SiloKitException $e) {
+            // Paused: it may resume, so retry. Gone: retrying cannot help.
+            throw new TransportFailure('The WhatsApp connection is ' . ($e->errorCode === ErrorCode::ResourceNotFound ? 'gone.' : 'paused.'),
+                $e->errorCode === ErrorCode::ResourceNotFound);
+        }
+        $templates = $conversations->templates($context, $connectionId);
+        try {
+            WhatsAppRules::assertSendable($content, $conversations->lastInboundAt($context, $connectionId, $recipient), $this->clock->now()->toString(), $templates);
+        } catch (SiloKitException $e) {
+            if ($e->errorCode === ErrorCode::WhatsAppWindowClosed) {
+                throw new WindowClosed('window_closed: the 24-hour window closed before the message could be sent.');
+            }
+            throw new TransportFailure('The template is no longer registered on the connection.', true);
+        }
+        if ($content['type'] === 'template') {
+            foreach ($templates as $t) {
+                if ($t['name'] === $content['name'] && $t['language'] === $content['language']) {
+                    $content['provider_template_ref'] = $t['provider_template_ref'];
+                }
+            }
+        }
+        $transport = $this->whatsApp[$connection->provider] ?? throw new TransportFailure("No {$connection->provider} WhatsApp transport is configured.");
+        $sent = $transport->send(new OutboundMessage(Id::of(IdType::Message, $row['message_id']), $recipient, $row['purpose'], $content, $connectionId), $connection);
+
+        return [$transport->provider(), $sent->providerMessageId, $sent->renderedAs];
+    }
+
+    /**
+     * Rule communications.whatsapp-failure: a failure the provider posted after accepting a message is recorded
+     * once on the sent message; its status stays `sent`. An unknown or already recorded id is ignored, so a
+     * provider's retried callback changes nothing.
+     */
+    public function recordDeliveryFailure(SiloContext $context, string $provider, string $providerMessageId, string $code, string $failedAt): void
+    {
+        if (preg_match('/^[A-Za-z0-9_.-]{1,64}$/D', $code) !== 1 || $providerMessageId === '' || \strlen($providerMessageId) > 200) {
+            throw ContractViolation::validation('A delivery failure is {provider, provider message id, code, failed_at}.');
+        }
+        $failedAt = Timestamp::parse($failedAt)->toString();
+        $this->work->run($context, function (WorkTransaction $tx) use ($context, $provider, $providerMessageId, $code, $failedAt): void {
+            $row = $this->records->byProviderMessageId($tx, $provider, $providerMessageId);
+            if ($row === null || $row['channel'] !== 'whatsapp' || $row['status'] !== 'sent' || $row['delivery_error'] !== null) {
+                return;
+            }
+            $this->records->update($tx, $row['message_id'], ['delivery_error_code' => $code, 'delivery_failed_at' => $failedAt]);
+            $tx->audit()->record($context, 'DELIVERY_FAILED', 'message', $row['message_id'], AuditResult::Failed, "Provider code {$code}.",
+                ['delivery_error' => null], ['delivery_error' => ['code' => $code, 'failed_at' => $failedAt]]);
+        });
+    }
+
+    private function conversations(): ?Conversations
+    {
+        return $this->conversations === null ? null : ($this->conversations)();
     }
 
     /** A failed attempt: retry with backoff, or give up (rule communications.retry). */
@@ -309,11 +445,15 @@ final class MessageQueue implements Messages
     private function sendRequest(#[\SensitiveParameter] array $r): array
     {
         if (array_diff(array_keys($r), self::FIELDS) !== []) {
-            throw ContractViolation::validation('A send request is {channel, category, purpose, recipient, content, subject_ref, expires_at, locale}.');
+            throw ContractViolation::validation('A send request is {channel, category, purpose, recipient, content, subject_ref, expires_at, locale, connection_id}.');
         }
         $channel = $r['channel'] ?? null;
-        if (!\in_array($channel, ['email', 'sms'], true)) {
-            throw ContractViolation::validation('The channel is email or sms.');
+        if (!\in_array($channel, ['email', 'sms', 'whatsapp'], true)) {
+            throw ContractViolation::validation('The channel is email, sms or whatsapp.');
+        }
+        $connectionId = $r['connection_id'] ?? null;
+        if ($channel === 'whatsapp' ? !\is_string($connectionId) : $connectionId !== null) {
+            throw ContractViolation::validation('A WhatsApp message names its connection_id; email and SMS have none.');
         }
         if (!\in_array($r['category'] ?? null, ['transactional', 'operational'], true)) {
             throw ContractViolation::validation('The category is transactional or operational; marketing waits for consent and suppression.');
@@ -324,12 +464,18 @@ final class MessageQueue implements Messages
         $recipient = Recipient::of($channel, \is_string($r['recipient'] ?? null) ? $r['recipient'] : '');
         $content = $r['content'] ?? null;
         $text = static fn (mixed $v, int $max, bool $nullable = false): bool => ($nullable && $v === null) || (\is_string($v) && $v !== '' && mb_strlen($v) <= $max);
-        $ok = \is_array($content) && ($channel === 'email'
-            ? array_diff(array_keys($content), ['subject', 'text', 'html']) === [] && $text($content['subject'] ?? null, 200)
-                && $text($content['text'] ?? null, 100000) && $text($content['html'] ?? null, 500000, true)
-            : array_keys($content) === ['text'] && $text($content['text'], 1600));
+        $ok = \is_array($content) && match ($channel) {
+            'email' => array_diff(array_keys($content), ['subject', 'text', 'html']) === [] && $text($content['subject'] ?? null, 200)
+                && $text($content['text'] ?? null, 100000) && $text($content['html'] ?? null, 500000, true),
+            'sms' => array_keys($content) === ['text'] && $text($content['text'], 1600),
+            'whatsapp' => self::whatsAppContent($content, $text),
+        };
         if (!$ok) {
-            throw ContractViolation::validation($channel === 'email' ? 'Email content is {subject 1–200, text, html or null}.' : 'SMS content is {text 1–1600 characters}.');
+            throw ContractViolation::validation(match ($channel) {
+                'email' => 'Email content is {subject 1–200, text, html or null}.',
+                'sms' => 'SMS content is {text 1–1600 characters}.',
+                'whatsapp' => 'WhatsApp content is text, buttons (1–3), a list (1–10 rows) or a template, as contracts communications/whatsapp-content.',
+            });
         }
         if ($channel === 'email') {
             $content += ['html' => null];
@@ -350,8 +496,51 @@ final class MessageQueue implements Messages
             throw ContractViolation::validation('A message locale is a canonical locale, language[-Script][-REGION], or null.');
         }
 
-        return [['channel' => $channel, 'category' => $r['category'], 'purpose' => $r['purpose'], 'content' => $content, 'subject_ref' => $subject,
-            'expires_at' => $expires, 'locale' => $locale], $recipient];
+        $request = ['channel' => $channel, 'category' => $r['category'], 'purpose' => $r['purpose'], 'content' => $content, 'subject_ref' => $subject,
+            'expires_at' => $expires, 'locale' => $locale];
+        if ($channel === 'whatsapp') {
+            $request['connection_id'] = Id::of(IdType::Connection, $connectionId)->value; // only WhatsApp's request hash carries it
+        }
+
+        return [$request, $recipient];
+    }
+
+    /**
+     * Contracts communications/whatsapp-content. Unique ids are checked with the window (rule communications.whatsapp-content).
+     *
+     * @param array<string, mixed> $c
+     * @param \Closure(mixed, int, bool=): bool $text
+     */
+    private static function whatsAppContent(#[\SensitiveParameter] array $c, \Closure $text): bool
+    {
+        $keys = array_keys($c);
+        sort($keys);
+        $items = static function (mixed $list, int $max, int $idMax, int $titleMax, bool $described) use ($text): bool {
+            if (!\is_array($list) || !array_is_list($list) || $list === [] || \count($list) > $max) {
+                return false;
+            }
+            foreach ($list as $i) {
+                if (!\is_array($i) || array_diff(array_keys($i), $described ? ['id', 'title', 'description'] : ['id', 'title']) !== []
+                    || !\is_string($i['id'] ?? null) || \strlen($i['id']) > $idMax || preg_match('/^[A-Za-z0-9_.:-]+$/D', $i['id']) !== 1
+                    || !$text($i['title'] ?? null, $titleMax) || (\array_key_exists('description', $i) && !$text($i['description'], 72))) {
+                    return false;
+                }
+            }
+
+            return true;
+        };
+
+        return match ($c['type'] ?? null) {
+            'text' => $keys === ['text', 'type'] && $text($c['text'], 4096),
+            'buttons' => $keys === ['body', 'buttons', 'type'] && $text($c['body'], 1024) && $items($c['buttons'], 3, 256, 20, false),
+            'list' => $keys === ['body', 'button_label', 'rows', 'type'] && $text($c['body'], 1024) && $text($c['button_label'], 20)
+                && $items($c['rows'], 10, 200, 24, true),
+            'template' => $keys === ['language', 'name', 'parameters', 'type'] && \is_string($c['name']) && preg_match('/^[a-z0-9_]{1,512}$/D', $c['name']) === 1
+                && \is_string($c['language']) && preg_match('/^[a-z]{2,3}(_[A-Z]{2})?$/D', $c['language']) === 1
+                && \is_array($c['parameters']) && array_is_list($c['parameters']) && \count($c['parameters']) <= 20
+                && array_filter($c['parameters'], static fn (mixed $p): bool => !$text($p, 1024)) === [],
+            default => false,
+        };
     }
 
     /** @return array<string, mixed> contracts communications/message */

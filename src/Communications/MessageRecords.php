@@ -35,10 +35,17 @@ interface MessageRecords
      */
     public function nextDue(WorkTransaction $tx, Timestamp $now, Timestamp $staleBefore): ?array;
 
+    /**
+     * Locks and returns the message a provider accepted under this id, or null.
+     *
+     * @return array<string, mixed>|null the row
+     */
+    public function byProviderMessageId(WorkTransaction $tx, string $provider, string $providerMessageId): ?array;
+
     /** Messages admitted for this fingerprint and channel in [$from, $to). */
     public function admitted(WorkTransaction $tx, string $fingerprint, string $channel, Timestamp $from, Timestamp $to): int;
 
-    /** @param array<string, mixed> $changes status, attempts, admitted_at, claimed_at, next_attempt_at, sent_at, closed_at, provider, provider_message_id, sealed (only to null) */
+    /** @param array<string, mixed> $changes status, attempts, admitted_at, claimed_at, next_attempt_at, sent_at, closed_at, provider, provider_message_id, sealed (only to null), rendered_as, delivery_error_code, delivery_failed_at */
     public function update(WorkTransaction $tx, string $messageId, array $changes): void;
 
     /** @return array{daily_cap: int, retention_days: int, reason: string}|null */

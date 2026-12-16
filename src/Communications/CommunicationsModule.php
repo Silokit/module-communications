@@ -8,15 +8,20 @@ use SiloKit\Communications\Postgres\PgMessageRecords;
 use SiloKit\Communications\Transport\LogTransport;
 use SiloKit\Communications\Transport\SymfonyMailerTransport;
 use SiloKit\Communications\Transport\SymfonyTexterTransport;
+use SiloKit\Communications\Transport\WhatsApp\CurlWhatsAppHttp;
+use SiloKit\Communications\Transport\WhatsApp\MetaWhatsAppTransport;
+use SiloKit\Communications\Transport\WhatsApp\TwilioWhatsAppTransport;
+use SiloKit\Contracts\Channels\Conversations;
 use SiloKit\Contracts\Communications\Messages;
 use SiloKit\Contracts\Communications\MessageTransport;
 use SiloKit\Contracts\Error\ContractViolation;
 use SiloKit\Contracts\Module\Extension;
+use SiloKit\Contracts\Module\HubServices;
 use SiloKit\Contracts\Module\Provider;
 use SiloKit\Contracts\Module\Services;
 
 /**
- * Outbound email and SMS as an application gets it (D46): `$kit->extension('communications')->messages`,
+ * Outbound email, SMS and WhatsApp as an application gets it (D46, D60): `$kit->extension('communications')->messages`,
  * booted by Core. Every call shares Core's units of work, Policy and Audit.
  *
  * Configuration (the `communications` section):
@@ -26,6 +31,9 @@ use SiloKit\Contracts\Module\Services;
  * and at runtime, from the environment or a vault (vault://communications), never silokit.yaml:
  *   secrets.sealing: {key_id: secret ≥32 bytes, …} (earlier keys still open older messages),
  *   secrets.fingerprint: ≥32 bytes, secrets.dsn.email / secrets.dsn.sms: the provider DSNs.
+ * WhatsApp needs no configuration here: the connection, its provider and its secrets are module-channels'
+ * (`$kit->extension('channels')->conversations`, looked up when first needed); the Meta and Twilio adapters reach
+ * graph.facebook.com and api.twilio.com over HTTPS.
  * Nothing connects at boot: a provider is reached when the worker first sends.
  */
 final class CommunicationsModule implements Provider, Extension
@@ -56,8 +64,19 @@ final class CommunicationsModule implements Provider, Extension
         }
         $transports = self::transports($config, $secrets, $services->environment());
         try {
+            $conversations = $services instanceof HubServices
+                ? static function () use ($services): ?Conversations {
+                    $c = $services->extension('channels');
+                    $conversations = $c !== null && property_exists($c, 'conversations') ? $c->conversations : null;
+
+                    return $conversations instanceof Conversations ? $conversations : null;
+                }
+                : null;
+            $http = \function_exists('curl_init') ? new CurlWhatsAppHttp() : null;
+            $whatsApp = $http === null ? [] : [new MetaWhatsAppTransport($http), new TwilioWhatsAppTransport($http)];
+
             return new self(new MessageQueue($services->work(), $services->authorization(), $services->clock(), new PgMessageRecords(),
-                new Sealer($sealing, $keyId), $fingerprint, $transports));
+                new Sealer($sealing, $keyId), $fingerprint, $transports, $whatsApp, $conversations));
         } catch (\InvalidArgumentException $e) {
             throw ContractViolation::validation($e->getMessage());
         }

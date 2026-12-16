@@ -10,8 +10,10 @@ use SiloKit\Communications\Postgres\PgMessageRecords;
 use SiloKit\Communications\Sealer;
 use SiloKit\Communications\Tests\Doubles\Authorizer;
 use SiloKit\Communications\Tests\Doubles\Contexts;
+use SiloKit\Communications\Tests\Doubles\FakeConversations;
 use SiloKit\Communications\Tests\Doubles\InMemoryMessageRecords;
 use SiloKit\Communications\Tests\Doubles\ScriptedTransport;
+use SiloKit\Communications\Tests\Doubles\ScriptedWhatsApp;
 use SiloKit\Communications\Tests\Doubles\Work;
 use SiloKit\Contracts\Error\ErrorCode;
 use SiloKit\Contracts\Error\SiloKitException;
@@ -133,6 +135,65 @@ final class CommunicationsPgTest extends PgTestCase
         } catch (\PDOException $e) {
             self::assertSame('23514', $e->getCode());
         }
+    }
+
+    public function testWhatsAppRoundTripsWithItsConnectionAndALateFailureIsKeptOnce(): void
+    {
+        $app = Contexts::service('SILO-COMMS-W');
+        $probe = new Work(new InMemoryMessageRecords());
+        $conversations = new FakeConversations(Id::generate(IdType::Connection), $probe);
+        $conversations->lastInbound['+27821234589'] = '2026-12-04T09:30:00Z';
+        $meta = new ScriptedWhatsApp('meta', $probe);
+        $queue = new MessageQueue(self::work(), new Authorizer(), self::$clock, new PgMessageRecords(), new Sealer(['k1' => str_repeat('s', 32)], 'k1'),
+            str_repeat('f', 32), [$this->sms], [$meta], static fn () => $conversations);
+        $request = ['channel' => 'whatsapp', 'category' => 'operational', 'purpose' => 'order_ready', 'recipient' => '+27821234589',
+            'content' => ['type' => 'buttons', 'body' => 'Collect order 1042?', 'buttons' => [['id' => 'yes', 'title' => 'Yes'], ['id' => 'no', 'title' => 'No']]],
+            'subject_ref' => null, 'expires_at' => null, 'connection_id' => $conversations->connectionId->value];
+        $key = self::key();
+        $m = $queue->send($app, $request, $key);
+        self::assertSame(CanonicalJson::encode($m), CanonicalJson::encode($queue->send($app, $request, $key)));
+        self::assertSame($conversations->connectionId->value, self::$admin->query("SELECT connection_id FROM communication_messages WHERE message_id = '{$m['message_id']}'")->fetchColumn());
+
+        self::assertSame(1, $queue->deliverDue($app));
+        self::assertSame(['type' => 'buttons', 'body' => 'Collect order 1042?', 'buttons' => [['id' => 'yes', 'title' => 'Yes'], ['id' => 'no', 'title' => 'No']]],
+            $meta->sent[0][0]->content, 'opened after the round trip');
+        $queue->recordDeliveryFailure($app, 'meta', 'wamid.meta.1', '131026', '2026-12-04T10:00:07Z');
+        $queue->recordDeliveryFailure($app, 'meta', 'wamid.meta.1', '131047', '2026-12-04T10:00:09Z');
+        $read = $queue->message($app, Id::of(IdType::Message, $m['message_id']));
+        self::assertSame(['sent', 'native', ['code' => '131026', 'failed_at' => '2026-12-04T10:00:07Z']], [$read['status'], $read['rendered_as'], $read['delivery_error']]);
+        $queue->recordDeliveryFailure(Contexts::service('SILO-COMMS-X'), 'meta', 'wamid.meta.1', '1', '2026-12-04T10:00:09Z'); // another Silo finds nothing
+        self::assertSame('131026', self::$admin->query("SELECT delivery_error_code FROM communication_messages WHERE message_id = '{$m['message_id']}'")->fetchColumn());
+
+        $id = $m['message_id'];
+        foreach (["UPDATE communication_messages SET connection_id = '" . Id::generate(IdType::Connection)->value . "' WHERE message_id = ?",
+            "UPDATE communication_messages SET rendered_as = 'numbered_text' WHERE message_id = ?",
+            "UPDATE communication_messages SET delivery_error_code = 'x' WHERE message_id = ?",
+            "UPDATE communication_messages SET delivery_failed_at = NULL WHERE message_id = ?"] as $sql) {
+            try {
+                self::$admin->prepare($sql)->execute([$id]);
+                self::fail("accepted: {$sql}");
+            } catch (\PDOException $e) {
+                self::assertSame('23514', $e->getCode(), $sql . ' ' . $e->getMessage());
+            }
+        }
+        $sms = $this->queue->send($app, self::sms(), self::key());
+        foreach (["UPDATE communication_messages SET connection_id = '" . Id::generate(IdType::Connection)->value . "' WHERE message_id = ?" => '23514',
+            "UPDATE communication_messages SET delivery_error_code = 'x', delivery_failed_at = now() WHERE message_id = ?" => '23514'] as $sql => $code) {
+            try {
+                self::$admin->prepare($sql)->execute([$sms['message_id']]);
+                self::fail("accepted: {$sql}");
+            } catch (\PDOException $e) {
+                self::assertSame($code, $e->getCode(), $sql . ' ' . $e->getMessage());
+            }
+        }
+        try {
+            self::$admin->exec("INSERT INTO communication_messages (silo_id, message_id, channel, category, purpose, recipient_masked, recipient_fingerprint, key_id, sealed)
+                VALUES ('SILO-COMMS-W', '" . Id::generate(IdType::Message)->value . "', 'fax', 'operational', 'order_ready', 'erased', 'erased', 'k1', '\\x00')");
+            self::fail('an unknown channel');
+        } catch (\PDOException $e) {
+            self::assertSame('23503', $e->getCode(), 'channels are a lookup table (D61)');
+        }
+        self::assertSame(['email', 'sms', 'whatsapp'], self::$admin->query('SELECT channel FROM communication_channels ORDER BY channel')->fetchAll(\PDO::FETCH_COLUMN));
     }
 
     private static function sms(array $over = []): array

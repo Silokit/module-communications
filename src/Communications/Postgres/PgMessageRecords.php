@@ -21,9 +21,9 @@ final class PgMessageRecords implements MessageRecords
 {
     private const COLUMNS = 'message_id, silo_id, channel, category, purpose, recipient_masked, recipient_fingerprint, subject_ref_type,
         subject_ref_id, expires_at, status, attempts, provider, provider_message_id, created_at, next_attempt_at, sent_at, closed_at,
-        key_id, sealed, admitted_at, claimed_at, locale';
+        key_id, sealed, admitted_at, claimed_at, locale, connection_id, rendered_as, delivery_error_code, delivery_failed_at';
     private const UPDATABLE = ['status', 'attempts', 'admitted_at', 'claimed_at', 'next_attempt_at', 'sent_at', 'closed_at', 'provider',
-        'provider_message_id', 'sealed'];
+        'provider_message_id', 'sealed', 'rendered_as', 'delivery_error_code', 'delivery_failed_at'];
 
     public function lock(WorkTransaction $tx, string $name): void
     {
@@ -34,11 +34,12 @@ final class PgMessageRecords implements MessageRecords
     public function insert(WorkTransaction $tx, array $row): void
     {
         $q = $tx->connection()->prepare('INSERT INTO communication_messages (message_id, channel, category, purpose, recipient_masked,
-                recipient_fingerprint, subject_ref_type, subject_ref_id, expires_at, created_at, key_id, sealed, locale)
-            VALUES (:id, :channel, :category, :purpose, :masked, :fingerprint, :ref_type, :ref_id, :expires, :created, :key_id, :sealed, :locale)');
+                recipient_fingerprint, subject_ref_type, subject_ref_id, expires_at, created_at, key_id, sealed, locale, connection_id)
+            VALUES (:id, :channel, :category, :purpose, :masked, :fingerprint, :ref_type, :ref_id, :expires, :created, :key_id, :sealed, :locale, :connection)');
         foreach (['id' => $row['message_id'], 'channel' => $row['channel'], 'category' => $row['category'], 'purpose' => $row['purpose'],
             'masked' => $row['recipient_masked'], 'fingerprint' => $row['recipient_fingerprint'], 'ref_type' => $row['subject_ref']['ref_type'] ?? null,
-            'ref_id' => $row['subject_ref']['ref_id'] ?? null, 'expires' => $row['expires_at'], 'created' => $row['created_at'], 'key_id' => $row['key_id'], 'locale' => $row['locale'] ?? null] as $k => $v) {
+            'ref_id' => $row['subject_ref']['ref_id'] ?? null, 'expires' => $row['expires_at'], 'created' => $row['created_at'], 'key_id' => $row['key_id'], 'locale' => $row['locale'] ?? null,
+            'connection' => $row['connection_id'] ?? null] as $k => $v) {
             $q->bindValue($k, $v);
         }
         $q->bindValue('sealed', $row['sealed'], \PDO::PARAM_LOB);
@@ -60,6 +61,16 @@ final class PgMessageRecords implements MessageRecords
             WHERE status = 'queued' OR (status = 'retrying' AND next_attempt_at <= :now) OR (status = 'sending' AND claimed_at < :stale)
             ORDER BY coalesce(next_attempt_at, created_at), message_id LIMIT 1 FOR UPDATE SKIP LOCKED");
         $q->execute(['now' => $now->toString(), 'stale' => $staleBefore->toString()]);
+        $row = $q->fetch(\PDO::FETCH_ASSOC);
+
+        return $row === false ? null : self::toRow($row);
+    }
+
+    public function byProviderMessageId(WorkTransaction $tx, string $provider, string $providerMessageId): ?array
+    {
+        $q = $tx->connection()->prepare('SELECT ' . self::COLUMNS . ' FROM communication_messages
+            WHERE provider = :p AND provider_message_id = :id ORDER BY message_id LIMIT 1 FOR UPDATE');
+        $q->execute(['p' => $provider, 'id' => $providerMessageId]);
         $row = $q->fetch(\PDO::FETCH_ASSOC);
 
         return $row === false ? null : self::toRow($row);
@@ -152,7 +163,8 @@ final class PgMessageRecords implements MessageRecords
             'provider_message_id' => $r['provider_message_id'], 'created_at' => $ts($r['created_at']), 'next_attempt_at' => $ts($r['next_attempt_at']),
             'sent_at' => $ts($r['sent_at']), 'closed_at' => $ts($r['closed_at']),
             'key_id' => $r['key_id'], 'sealed' => \is_string($sealed) ? $sealed : null, 'admitted_at' => $ts($r['admitted_at']), 'claimed_at' => $ts($r['claimed_at']),
-            'locale' => $r['locale'],
+            'locale' => $r['locale'], 'connection_id' => $r['connection_id'], 'rendered_as' => $r['rendered_as'],
+            'delivery_error' => $r['delivery_error_code'] === null ? null : ['code' => $r['delivery_error_code'], 'failed_at' => $ts($r['delivery_failed_at'])],
         ];
     }
 }

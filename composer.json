@@ -1,13 +1,14 @@
 {
     "name": "silokit/module-communications",
-    "description": "SiloKit Communications (D46): a Silo's transactional and operational email and SMS, sealed at rest, queued, capped and retried. No real provider is tested yet.",
+    "description": "SiloKit Communications (D46, D60): a Silo's transactional and operational email, SMS and WhatsApp, sealed at rest, queued, capped and retried. No real provider is tested yet.",
     "type": "library",
     "license": "proprietary",
     "keywords": [
         "silokit",
         "communications",
         "notifications",
-        "consent"
+        "consent",
+        "whatsapp"
     ],
     "repositories": [
         {
@@ -64,6 +65,7 @@
     },
     "suggest": {
         "symfony/mailer": "Transport\\SymfonyMailerTransport (email; any mailer DSN)",
-        "symfony/notifier": "Transport\\SymfonyTexterTransport (sms; with a texter bridge such as symfony/twilio-notifier)"
+        "symfony/notifier": "Transport\\SymfonyTexterTransport (sms; with a texter bridge such as symfony/twilio-notifier)",
+        "ext-curl": "Transport\\WhatsApp\\* (WhatsApp through Meta's Cloud API or Twilio)"
     }
 }
