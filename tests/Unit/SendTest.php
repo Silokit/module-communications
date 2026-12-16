@@ -37,7 +37,7 @@ final class SendTest extends QueueTestCase
         self::assertStringNotContainsString('example', json_encode($this->work->audit), 'audit carries no recipient');
         $policy = $this->authorizer->requests[0];
         self::assertSame(['SEND', 'message'], [$policy->action, $policy->resourceType]);
-        self::assertSame(['channel' => 'email', 'category' => 'transactional', 'purpose' => 'sign_in_code'], $policy->attributes);
+        self::assertSame(['channel' => 'email', 'category' => 'transactional', 'purpose' => 'sign_in_code', 'recipient_kind' => 'address'], $policy->attributes);
     }
 
     public function testTheSameRecipientHasTheSameFingerprintHoweverItIsWritten(): void

@@ -11,6 +11,7 @@ use SiloKit\Communications\Sealer;
 use SiloKit\Communications\Tests\Doubles\Authorizer;
 use SiloKit\Communications\Tests\Doubles\Contexts;
 use SiloKit\Communications\Tests\Doubles\FakeConversations;
+use SiloKit\Communications\Tests\Doubles\FakePersonPhones;
 use SiloKit\Communications\Tests\Doubles\InMemoryMessageRecords;
 use SiloKit\Communications\Tests\Doubles\ScriptedTransport;
 use SiloKit\Communications\Tests\Doubles\ScriptedWhatsApp;
@@ -135,6 +136,41 @@ final class CommunicationsPgTest extends PgTestCase
         } catch (\PDOException $e) {
             self::assertSame('23514', $e->getCode());
         }
+    }
+
+    public function testAMessageToAPersonKeepsTheirIdNotTheirPhoneAndFollowsANewNumber(): void
+    {
+        $app = Contexts::service('SILO-COMMS-P');
+        $phones = new FakePersonPhones(new Work(new InMemoryMessageRecords()));
+        $person = Id::generate(IdType::Person)->value;
+        $phones->phones[$person] = '+27821234589';
+        $phones->personas[] = $person;
+        $queue = new MessageQueue(self::work(), new Authorizer(), self::$clock, new PgMessageRecords(), new Sealer(['k1' => str_repeat('s', 32)], 'k1'),
+            str_repeat('f', 32), [$this->sms], [], null, static fn () => $phones);
+        $request = ['channel' => 'sms', 'category' => 'operational', 'purpose' => 'order_ready', 'recipient_person_id' => $person,
+            'content' => ['text' => 'ORD-1042 is READY.']];
+        $key = self::key();
+        $m = $queue->send($app, $request, $key);
+        self::assertSame(CanonicalJson::encode($m), CanonicalJson::encode($queue->send($app, $request, $key)), 'replayed');
+        $raw = self::$admin->query("SELECT recipient_person_id, recipient_masked, encode(sealed, 'escape') AS s FROM communication_messages WHERE message_id = '{$m['message_id']}'")->fetch();
+        self::assertSame([$person, '+27*******89'], [$raw['recipient_person_id'], $raw['recipient_masked']]);
+        self::assertStringNotContainsString('821234589', $raw['s']);
+
+        foreach (["UPDATE communication_messages SET recipient_person_id = '" . Id::generate(IdType::Person)->value . "' WHERE message_id = ?",
+            "UPDATE communication_messages SET recipient_person_id = NULL WHERE message_id = ?"] as $sql) {
+            try {
+                self::$admin->prepare($sql)->execute([$m['message_id']]);
+                self::fail("accepted: {$sql}");
+            } catch (\PDOException $e) {
+                self::assertSame('23514', $e->getCode(), $sql . ' ' . $e->getMessage());
+            }
+        }
+
+        $phones->phones[$person] = '+27831112277'; // a new number while queued
+        self::assertSame(1, $queue->deliverDue($app));
+        self::assertSame('+27831112277', $this->sms->sent[0]->recipient->value(), 'opened after the round trip, to the PERSON\'s phone now');
+        $sent = $queue->message($app, Id::of(IdType::Message, $m['message_id']));
+        self::assertSame(['sent', $person], [$sent['status'], $sent['recipient_person_id']]);
     }
 
     public function testWhatsAppRoundTripsWithItsConnectionAndALateFailureIsKeptOnce(): void

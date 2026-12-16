@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace SiloKit\Communications;
 
 use SiloKit\Contracts\Audit\AuditResult;
+use SiloKit\Contracts\Authentication\PersonPhones;
 use SiloKit\Contracts\Channels\Conversations;
 use SiloKit\Contracts\Communications\DeliveryFailures;
 use SiloKit\Contracts\Communications\CommunicationRules;
@@ -48,11 +49,17 @@ use SiloKit\Contracts\Time\Timestamp;
  * connection, its templates and the 24-hour window; they are checked when the message is queued and again just
  * before the provider call, and a window that closed meanwhile gives the message up. A failure the provider
  * reports later is recorded on the sent message (DeliveryFailures, called by module-channels).
+ *
+ * A PERSON as recipient (D62, rule communications.person): an SMS or WhatsApp message may name a PERSON instead of an
+ * address. module-auth (PersonPhones) finds their bound phone after SEND is authorized, and again just before the
+ * provider call; the phone is never stored or sealed (the sealed part holds the PERSON's id), and a PERSON who cannot
+ * be reached is refused with RECIPIENT_UNAVAILABLE at send, or gives the message up at delivery. Policy sees
+ * `recipient_kind` (`address` or `person`) on SEND.
  */
 final class MessageQueue implements Messages, DeliveryFailures
 {
     private const PRODUCER = 'module-communications';
-    private const FIELDS = ['channel', 'category', 'purpose', 'recipient', 'content', 'subject_ref', 'expires_at', 'locale', 'connection_id'];
+    private const FIELDS = ['channel', 'category', 'purpose', 'recipient', 'recipient_person_id', 'content', 'subject_ref', 'expires_at', 'locale', 'connection_id'];
     public const LEASE_SECONDS = 600;
 
     /** @var array<string, MessageTransport> channel => transport */
@@ -64,6 +71,7 @@ final class MessageQueue implements Messages, DeliveryFailures
      * @param iterable<MessageTransport> $transports
      * @param iterable<WhatsAppTransport> $whatsAppTransports
      * @param (\Closure(): ?Conversations)|null $conversations module-channels, looked up when first needed
+     * @param (\Closure(): ?PersonPhones)|null $personPhones module-auth, looked up when first needed (D62)
      */
     public function __construct(
         private readonly SiloWork $work,
@@ -75,6 +83,7 @@ final class MessageQueue implements Messages, DeliveryFailures
         iterable $transports,
         iterable $whatsAppTransports = [],
         private readonly ?\Closure $conversations = null,
+        private readonly ?\Closure $personPhones = null,
     ) {
         if (\strlen($fingerprintKey) < 32) {
             throw new \InvalidArgumentException('The fingerprint key has at least 32 bytes.');
@@ -89,18 +98,19 @@ final class MessageQueue implements Messages, DeliveryFailures
 
     public function send(SiloContext $context, #[\SensitiveParameter] array $request, IdempotencyKey $key): array
     {
-        [$request, $recipient] = $this->sendRequest($request);
+        [$request, $recipient, $personId] = $this->sendRequest($request);
         // Keyed, so the stored hash reveals nothing about a code or a recipient.
-        $requestHash = 'sha256:' . hash_hmac('sha256', CanonicalJson::encode(['request' => $request, 'recipient' => $recipient->value()]), $this->fingerprintKey);
-        if ($request['channel'] === 'whatsapp') {
-            // Replay and Policy first, so only a caller allowed to send learns whether a window is open; then the
-            // window and the templates, which are module-channels' units of work and cannot run inside this one.
-            $replay = $this->work->run($context, function (WorkTransaction $tx) use ($context, $request, $key, $requestHash): ?array {
+        $requestHash = 'sha256:' . hash_hmac('sha256', CanonicalJson::encode(['request' => $request, 'recipient' => $recipient?->value()]), $this->fingerprintKey);
+        $attributes = ['channel' => $request['channel'], 'category' => $request['category'], 'purpose' => $request['purpose'],
+            'recipient_kind' => $personId === null ? 'address' : 'person'];
+        if ($request['channel'] === 'whatsapp' || $personId !== null) {
+            // Replay and Policy first, so only a caller allowed to send learns whether a window is open or a PERSON
+            // reachable; then module-channels' and module-auth's checks, which are units of work of their own.
+            $replay = $this->work->run($context, function (WorkTransaction $tx) use ($context, $attributes, $key, $requestHash): ?array {
                 $this->records->lock($tx, 'sendMessage:' . $context->principal->id()->value . ':' . $key->hash());
                 $replay = $this->replay($tx, $context, 'sendMessage', $key, $requestHash);
                 if ($replay === null) {
-                    $this->authorization->authorize(new PolicyRequest($context, 'SEND', 'message', null,
-                        ['channel' => $request['channel'], 'category' => $request['category'], 'purpose' => $request['purpose']]), sensitive: true);
+                    $this->authorization->authorize(new PolicyRequest($context, 'SEND', 'message', null, $attributes), sensitive: true);
                 }
 
                 return $replay;
@@ -108,20 +118,28 @@ final class MessageQueue implements Messages, DeliveryFailures
             if ($replay !== null) {
                 return $replay;
             }
-            $conversations = $this->conversations() ?? throw ContractViolation::validation('WhatsApp needs module-channels.');
-            $connectionId = Id::of(IdType::Connection, $request['connection_id']);
-            $conversations->sendingConnection($context, $connectionId);
-            WhatsAppRules::assertSendable($request['content'], $conversations->lastInboundAt($context, $connectionId, $recipient),
-                $this->clock->now()->toString(), $conversations->templates($context, $connectionId));
+            $conversations = null;
+            if ($request['channel'] === 'whatsapp') {
+                $conversations = $this->conversations() ?? throw ContractViolation::validation('WhatsApp needs module-channels.');
+                $conversations->sendingConnection($context, Id::of(IdType::Connection, $request['connection_id']));
+            }
+            if ($personId !== null) {
+                $recipient = $this->reach($context, $request, $personId, $conversations);
+            }
+            if ($conversations !== null) {
+                $connectionId = Id::of(IdType::Connection, $request['connection_id']);
+                WhatsAppRules::assertSendable($request['content'], $conversations->lastInboundAt($context, $connectionId, $recipient),
+                    $this->clock->now()->toString(), $conversations->templates($context, $connectionId));
+            }
         }
+        \assert($recipient instanceof Recipient);
 
-        return $this->work->run($context, function (WorkTransaction $tx) use ($context, $request, $recipient, $key, $requestHash): array {
+        return $this->work->run($context, function (WorkTransaction $tx) use ($context, $request, $recipient, $personId, $attributes, $key, $requestHash): array {
             $this->records->lock($tx, 'sendMessage:' . $context->principal->id()->value . ':' . $key->hash());
             if (($replay = $this->replay($tx, $context, 'sendMessage', $key, $requestHash)) !== null) {
                 return $replay;
             }
-            $this->authorization->authorize(new PolicyRequest($context, 'SEND', 'message', null,
-                ['channel' => $request['channel'], 'category' => $request['category'], 'purpose' => $request['purpose']]), sensitive: true);
+            $this->authorization->authorize(new PolicyRequest($context, 'SEND', 'message', null, $attributes), sensitive: true);
             $row = [
                 'message_id' => Id::generate(IdType::Message)->value, 'silo_id' => $context->siloId->value, 'channel' => $request['channel'],
                 'category' => $request['category'], 'purpose' => $request['purpose'], 'recipient_masked' => $recipient->masked(),
@@ -130,8 +148,10 @@ final class MessageQueue implements Messages, DeliveryFailures
                 'created_at' => $this->clock->now()->toString(), 'next_attempt_at' => null, 'sent_at' => null, 'closed_at' => null,
                 'key_id' => $this->sealer->keyId(), 'admitted_at' => null, 'claimed_at' => null, 'locale' => $request['locale'],
                 'connection_id' => $request['connection_id'] ?? null, 'rendered_as' => null, 'delivery_error' => null,
+                'recipient_person_id' => $personId?->value,
             ];
-            $row['sealed'] = $this->sealer->seal($row, $recipient, $request['content']);
+            // A PERSON's phone is not sealed: the PERSON's id is, and the phone is found again at delivery.
+            $row['sealed'] = $this->sealer->seal($row, $personId === null ? $recipient : null, $request['content']);
             $this->records->insert($tx, $row);
             $message = self::contract($this->records->byId($tx, $row['message_id']) ?? $row);
             $tx->audit()->record($context, 'SEND', 'message', $message['message_id'], AuditResult::Success, null, null,
@@ -265,6 +285,23 @@ final class MessageQueue implements Messages, DeliveryFailures
             return;
         }
         [$recipient, $content] = $opened;
+        if ($recipient === null) {
+            // Addressed to a PERSON: their phone now, so a changed number is followed and a retired one never used.
+            $phones = $this->personPhones();
+            $recipient = $phones?->phoneOf($context, Id::of(IdType::Person, (string) $row['recipient_person_id']), $row['channel']);
+            if ($recipient === null) {
+                $this->work->run($context, function (WorkTransaction $tx) use ($context, $row, $phones): void {
+                    $current = $this->records->byId($tx, $row['message_id']);
+                    if ($current === null || $current['status'] !== 'sending') {
+                        return;
+                    }
+                    $phones === null ? $this->failed($tx, $context, $current, 'module-auth is not booted.')
+                        : $this->close($tx, $context, $current, 'given_up', 'recipient_unavailable: the PERSON has no bound phone now.');
+                });
+
+                return;
+            }
+        }
         $renderedAs = null;
         try {
             if ($row['channel'] === 'whatsapp') {
@@ -381,6 +418,31 @@ final class MessageQueue implements Messages, DeliveryFailures
         return $this->conversations === null ? null : ($this->conversations)();
     }
 
+    private function personPhones(): ?PersonPhones
+    {
+        return $this->personPhones === null ? null : ($this->personPhones)();
+    }
+
+    /**
+     * Rule communications.person: the PERSON's bound phone, if they hold a PERSONA in this Silo or, on WhatsApp, have
+     * written to the connection. One code for every refusal.
+     *
+     * @param array<string, mixed> $request
+     * @throws SiloKitException RECIPIENT_UNAVAILABLE
+     */
+    private function reach(SiloContext $context, array $request, Id $personId, ?Conversations $conversations): Recipient
+    {
+        $phones = $this->personPhones() ?? throw ContractViolation::validation('Sending to a PERSON needs module-auth.');
+        $phone = $phones->phoneOf($context, $personId, $request['channel']);
+        $holds = $phone !== null && $phones->holdsPersona($context, $personId);
+        $written = $phone !== null && !$holds && $conversations !== null
+            && $conversations->lastInboundAt($context, Id::of(IdType::Connection, $request['connection_id']), $phone) !== null;
+        CommunicationRules::assertPersonReachable($request['channel'], $phone !== null, $holds, $written);
+        \assert($phone !== null);
+
+        return $phone;
+    }
+
     /** A failed attempt: retry with backoff, or give up (rule communications.retry). */
     private function failed(WorkTransaction $tx, SiloContext $context, array $row, string $why): array
     {
@@ -440,12 +502,12 @@ final class MessageQueue implements Messages, DeliveryFailures
      * Checks a communications/send-request; refuses marketing, templates and anything the server decides.
      *
      * @param array<string, mixed> $r
-     * @return array{0: array<string, mixed>, 1: Recipient} the request without the recipient, and the recipient
+     * @return array{0: array<string, mixed>, 1: ?Recipient, 2: ?Id} the request without the recipient, and the recipient or the PERSON
      */
     private function sendRequest(#[\SensitiveParameter] array $r): array
     {
         if (array_diff(array_keys($r), self::FIELDS) !== []) {
-            throw ContractViolation::validation('A send request is {channel, category, purpose, recipient, content, subject_ref, expires_at, locale, connection_id}.');
+            throw ContractViolation::validation('A send request is {channel, category, purpose, recipient or recipient_person_id, content, subject_ref, expires_at, locale, connection_id}.');
         }
         $channel = $r['channel'] ?? null;
         if (!\in_array($channel, ['email', 'sms', 'whatsapp'], true)) {
@@ -461,7 +523,22 @@ final class MessageQueue implements Messages, DeliveryFailures
         if (!\is_string($r['purpose'] ?? null) || preg_match('/^[a-z][a-z0-9_]{1,63}$/D', $r['purpose']) !== 1) {
             throw ContractViolation::validation('A purpose is 2–64 lowercase letters, digits or underscores.');
         }
-        $recipient = Recipient::of($channel, \is_string($r['recipient'] ?? null) ? $r['recipient'] : '');
+        $personId = null;
+        $recipient = null;
+        if (($r['recipient_person_id'] ?? null) !== null) {
+            if (($r['recipient'] ?? null) !== null) {
+                throw ContractViolation::validation('A message goes to an address or to a PERSON, not both.');
+            }
+            if ($channel === 'email') {
+                throw ContractViolation::validation('Only an SMS or WhatsApp message is addressed to a PERSON.');
+            }
+            if (!\is_string($r['recipient_person_id']) || !str_starts_with($r['recipient_person_id'], 'per_')) {
+                throw ContractViolation::validation('recipient_person_id is a PERSON id.');
+            }
+            $personId = Id::of(IdType::Person, $r['recipient_person_id']);
+        } else {
+            $recipient = Recipient::of($channel, \is_string($r['recipient'] ?? null) ? $r['recipient'] : '');
+        }
         $content = $r['content'] ?? null;
         $text = static fn (mixed $v, int $max, bool $nullable = false): bool => ($nullable && $v === null) || (\is_string($v) && $v !== '' && mb_strlen($v) <= $max);
         $ok = \is_array($content) && match ($channel) {
@@ -501,8 +578,11 @@ final class MessageQueue implements Messages, DeliveryFailures
         if ($channel === 'whatsapp') {
             $request['connection_id'] = Id::of(IdType::Connection, $connectionId)->value; // only WhatsApp's request hash carries it
         }
+        if ($personId !== null) {
+            $request['recipient_person_id'] = $personId->value; // only a PERSON's request hash carries it
+        }
 
-        return [$request, $recipient];
+        return [$request, $recipient, $personId];
     }
 
     /**

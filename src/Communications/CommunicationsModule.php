@@ -11,6 +11,7 @@ use SiloKit\Communications\Transport\SymfonyTexterTransport;
 use SiloKit\Communications\Transport\WhatsApp\CurlWhatsAppHttp;
 use SiloKit\Communications\Transport\WhatsApp\MetaWhatsAppTransport;
 use SiloKit\Communications\Transport\WhatsApp\TwilioWhatsAppTransport;
+use SiloKit\Contracts\Authentication\PersonPhones;
 use SiloKit\Contracts\Channels\Conversations;
 use SiloKit\Contracts\Communications\Messages;
 use SiloKit\Contracts\Communications\MessageTransport;
@@ -34,6 +35,7 @@ use SiloKit\Contracts\Module\Services;
  * WhatsApp needs no configuration here: the connection, its provider and its secrets are module-channels'
  * (`$kit->extension('channels')->conversations`, looked up when first needed); the Meta and Twilio adapters reach
  * graph.facebook.com and api.twilio.com over HTTPS.
+ * A message addressed to a PERSON (D62) finds their phone through module-auth (`$kit->extension('auth')->personPhones`).
  * Nothing connects at boot: a provider is reached when the worker first sends.
  */
 final class CommunicationsModule implements Provider, Extension
@@ -72,11 +74,20 @@ final class CommunicationsModule implements Provider, Extension
                     return $conversations instanceof Conversations ? $conversations : null;
                 }
                 : null;
+            // A PERSON as recipient (D62): module-auth boots after this module, so it is looked up when first needed.
+            $personPhones = $services instanceof HubServices
+                ? static function () use ($services): ?PersonPhones {
+                    $a = $services->extension('auth');
+                    $phones = $a !== null && property_exists($a, 'personPhones') ? $a->personPhones : null;
+
+                    return $phones instanceof PersonPhones ? $phones : null;
+                }
+                : null;
             $http = \function_exists('curl_init') ? new CurlWhatsAppHttp() : null;
             $whatsApp = $http === null ? [] : [new MetaWhatsAppTransport($http), new TwilioWhatsAppTransport($http)];
 
             return new self(new MessageQueue($services->work(), $services->authorization(), $services->clock(), new PgMessageRecords(),
-                new Sealer($sealing, $keyId), $fingerprint, $transports, $whatsApp, $conversations));
+                new Sealer($sealing, $keyId), $fingerprint, $transports, $whatsApp, $conversations, $personPhones));
         } catch (\InvalidArgumentException $e) {
             throw ContractViolation::validation($e->getMessage());
         }

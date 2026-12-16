@@ -37,15 +37,24 @@ final class Sealer
     }
 
     /**
-     * @param array<string, mixed> $message with message_id, silo_id, channel, purpose, expires_at, key_id
+     * A message addressed to a PERSON (D62) is sealed with the PERSON's id in place of the recipient: its phone is
+     * never sealed, and a record whose PERSON was changed no longer opens.
+     *
+     * @param array<string, mixed> $message with message_id, silo_id, channel, purpose, expires_at, key_id (and recipient_person_id)
+     * @param Recipient|null $recipient null when the message is addressed to the PERSON in $message['recipient_person_id']
      * @param array<string, mixed> $content
      * @return string nonce || ciphertext
      */
-    public function seal(array $message, Recipient $recipient, #[\SensitiveParameter] array $content): string
+    public function seal(array $message, ?Recipient $recipient, #[\SensitiveParameter] array $content): string
     {
+        $person = $message['recipient_person_id'] ?? null;
+        if (($recipient === null) === ($person === null)) {
+            throw new \LogicException('A message is sealed with its recipient or its PERSON, one of them.');
+        }
         $key = CommunicationRules::sealKey($this->secrets[$message['key_id']] ?? throw new \LogicException('Unknown sealing key.'), SiloId::of($message['silo_id']));
         $nonce = random_bytes(SODIUM_CRYPTO_AEAD_XCHACHA20POLY1305_IETF_NPUBBYTES);
-        $plain = json_encode(['recipient' => $recipient->value(), 'content' => $content], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $plain = json_encode($recipient === null ? ['recipient_person_id' => $person, 'content' => $content] : ['recipient' => $recipient->value(), 'content' => $content],
+            JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
         try {
             return $nonce . sodium_crypto_aead_xchacha20poly1305_ietf_encrypt($plain, CommunicationRules::associatedData($message), $nonce, $key);
         } finally {
@@ -56,7 +65,8 @@ final class Sealer
 
     /**
      * @param array<string, mixed> $message the stored row
-     * @return array{0: Recipient, 1: array<string, mixed>}|null null when it cannot be opened
+     * @return array{0: ?Recipient, 1: array<string, mixed>}|null null when it cannot be opened; the recipient is null
+     *         when the message is addressed to its PERSON (found again at delivery)
      */
     public function open(array $message, string $sealed): ?array
     {
@@ -78,7 +88,15 @@ final class Sealer
         }
         $data = json_decode($plain, true);
         sodium_memzero($plain);
-        if (!\is_array($data) || !\is_string($data['recipient'] ?? null) || !\is_array($data['content'] ?? null)) {
+        if (!\is_array($data) || !\is_array($data['content'] ?? null)) {
+            return null;
+        }
+        $person = $message['recipient_person_id'] ?? null;
+        if (\array_key_exists('recipient_person_id', $data)) {
+            // Sealed for a PERSON: it opens only on the record of that same PERSON.
+            return \is_string($person) && $data['recipient_person_id'] === $person && !\array_key_exists('recipient', $data) ? [null, $data['content']] : null;
+        }
+        if ($person !== null || !\is_string($data['recipient'] ?? null)) {
             return null;
         }
         try {

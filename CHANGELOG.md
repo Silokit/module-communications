@@ -2,6 +2,15 @@
 
 ## Unreleased (0.1.0-dev)
 
+- **Send to a PERSON (D62, communications 0.4.0).** A send request may name `recipient_person_id` (SMS, WhatsApp)
+  instead of `recipient`. After SEND is authorized (Policy attribute `recipient_kind`), module-auth's `PersonPhones`
+  finds the bound phone; the PERSON must hold a PERSONA in the Silo or, on WhatsApp, have written to the connection,
+  else `RECIPIENT_UNAVAILABLE`. The sealed part holds the PERSON's id, never the phone; delivery finds the phone again
+  (a new number is followed; none gives the message up with `recipient_unavailable`). Silo migration
+  `0004_person_recipient` adds `recipient_person_id`, its index and a guard. Contracts pinned at `add8ae8`; needs
+  `silokit/module-core-contracts` `c08f796` and `silokit/module-auth` `6827ee9` for PERSONs.
+  80/80 on PostgreSQL 16.
+
 - **WhatsApp out** (D60 W6–W8, contracts communications 0.3.0, pinned at `c17eba3`; needs
   `silokit/module-core-contracts` `bfbf9f5` or later). Channel `whatsapp` with `connection_id`; the window and
   templates checked through `module-channels`' `Conversations` at send and before delivery; Meta Cloud API and

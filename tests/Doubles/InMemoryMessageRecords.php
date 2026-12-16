@@ -65,7 +65,7 @@ final class InMemoryMessageRecords implements MessageRecords
     /** As PgMessageRecords reads it: the delivery error columns become one field. */
     private static function shaped(array $r): array
     {
-        $r += ['connection_id' => null, 'rendered_as' => null, 'delivery_error' => null];
+        $r += ['connection_id' => null, 'rendered_as' => null, 'delivery_error' => null, 'recipient_person_id' => null];
         if (($r['delivery_error_code'] ?? null) !== null) {
             $r['delivery_error'] = ['code' => $r['delivery_error_code'], 'failed_at' => $r['delivery_failed_at']];
         }
