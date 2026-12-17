@@ -2,6 +2,15 @@
 
 ## Unreleased (0.1.0-dev)
 
+- **PERSON erasure (D68, contracts pinned at `7ddaec7`).** Module 0.2.0, manifest `personal_data: true`;
+  `CommunicationsModule` provides `CommunicationsPersonEraser` (Silo scope, rule communications.erasure, through
+  `MessageQueue::erasePerson`). A PERSON's messages are those naming them (`recipient_person_id`) and those sent to an
+  address a message to them was sent to (the fingerprints those messages recorded). No address is looked up: the Hub
+  tombstone is applied first, so module-auth has already forgotten the PERSON's phones. Each message gets `erased` as
+  its masked recipient and fingerprint. Open ones close `dropped`, with the sealed part erased and MessageClosed
+  published (its causation is the tombstone). Core audits the report. Limit: a message sent only by address, to an
+  address no message to the PERSON ever used, is not found. Needs module-core `1ed845f`. 81/81 (PostgreSQL included).
+
 - **Send to a PERSON (D62, communications 0.4.0).** A send request may name `recipient_person_id` (SMS, WhatsApp)
   instead of `recipient`. After SEND is authorized (Policy attribute `recipient_kind`), module-auth's `PersonPhones`
   finds the bound phone; the PERSON must hold a PERSONA in the Silo or, on WhatsApp, have written to the connection,

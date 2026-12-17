@@ -16,6 +16,7 @@ use SiloKit\Contracts\Channels\Conversations;
 use SiloKit\Contracts\Communications\Messages;
 use SiloKit\Contracts\Communications\MessageTransport;
 use SiloKit\Contracts\Error\ContractViolation;
+use SiloKit\Contracts\Identity\ProvidesPersonErasers;
 use SiloKit\Contracts\Module\Extension;
 use SiloKit\Contracts\Module\HubServices;
 use SiloKit\Contracts\Module\Provider;
@@ -38,10 +39,16 @@ use SiloKit\Contracts\Module\Services;
  * A message addressed to a PERSON (D62) finds their phone through module-auth (`$kit->extension('auth')->personPhones`).
  * Nothing connects at boot: a provider is reached when the worker first sends.
  */
-final class CommunicationsModule implements Provider, Extension
+final class CommunicationsModule implements Provider, Extension, ProvidesPersonErasers
 {
     private function __construct(public readonly Messages $messages)
     {
+    }
+
+    /** D68, rule communications.erasure. */
+    public function personErasers(): array
+    {
+        return $this->messages instanceof MessageQueue ? [new CommunicationsPersonEraser($this->messages)] : [];
     }
 
     public static function name(): string

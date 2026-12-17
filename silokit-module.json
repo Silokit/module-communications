@@ -1,6 +1,6 @@
 {
     "name": "communications",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "class": "optional",
     "contracts_version": "^0.2",
     "core_constraint": "^0.1",
@@ -42,5 +42,6 @@
         "subscribes": []
     },
     "owner": "silokit-communications",
-    "isolation": "in_process_trusted"
+    "isolation": "in_process_trusted",
+    "personal_data": true
 }

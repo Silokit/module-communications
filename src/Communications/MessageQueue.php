@@ -24,6 +24,8 @@ use SiloKit\Contracts\Localization\LocaleRules;
 use SiloKit\Contracts\Error\ErrorCode;
 use SiloKit\Contracts\Error\SiloKitException;
 use SiloKit\Contracts\Event\EventEnvelope;
+use SiloKit\Contracts\Identity\ErasureReport;
+use SiloKit\Contracts\Identity\ErasureSubject;
 use SiloKit\Contracts\Identifier\Id;
 use SiloKit\Contracts\Identifier\IdType;
 use SiloKit\Contracts\Idempotency\IdempotencyKey;
@@ -454,6 +456,44 @@ final class MessageQueue implements Messages, DeliveryFailures
             'next_attempt_at' => Timestamp::fromDateTime($this->clock->now()->value->modify("+{$delay} seconds"))->toString()]);
 
         return $this->records->byId($tx, $row['message_id']);
+    }
+
+    /**
+     * Rule communications.erasure (D68), inside the erasure's unit of work for this Silo. The PERSON's messages are
+     * those naming them (recipient_person_id) and those sent to an address a message to them was sent to (the
+     * fingerprints those messages recorded): by the time a Silo is erased, module-auth has already forgotten the
+     * PERSON's phones (the Hub tombstone is applied first), so no address is looked up. Each gets `erased` as its
+     * masked recipient and fingerprint; an open one is closed `dropped` with its sealed part erased and
+     * MessageClosed published. Core audits the report (ERASE on the tombstone), so no message is audited on its own.
+     * Safe to repeat.
+     */
+    public function erasePerson(WorkTransaction $tx, ErasureSubject $subject, string $eraser): ErasureReport
+    {
+        $q = $tx->connection()->prepare("SELECT message_id, status FROM communication_messages WHERE recipient_fingerprint <> 'erased'
+            AND (recipient_person_id = :p OR recipient_fingerprint IN (SELECT recipient_fingerprint FROM communication_messages
+                 WHERE recipient_person_id = :p2 AND recipient_fingerprint <> 'erased'))
+            ORDER BY message_id FOR UPDATE");
+        $q->execute(['p' => $subject->personId->value, 'p2' => $subject->personId->value]);
+        $rows = $q->fetchAll(\PDO::FETCH_ASSOC);
+        \assert($subject->siloId !== null);
+        [$dropped, $deIdentified] = [0, 0];
+        $erase = $tx->connection()->prepare("UPDATE communication_messages SET recipient_masked = 'erased', recipient_fingerprint = 'erased' WHERE message_id = :id");
+        foreach ($rows as $row) {
+            if (\in_array($row['status'], ['queued', 'sending', 'retrying'], true)) {
+                $this->records->update($tx, $row['message_id'], ['status' => 'dropped', 'closed_at' => $this->clock->now()->toString(),
+                    'next_attempt_at' => null, 'claimed_at' => null, 'sealed' => null]);
+                $closed = self::contract($this->records->byId($tx, $row['message_id']));
+                $tx->outbox()->add(new EventEnvelope(Id::generate(IdType::Event), 'MessageClosed', 1, Scope::silo($subject->siloId), 'message',
+                    $row['message_id'], 1, $this->clock->now(), self::PRODUCER, Id::generate(IdType::Correlation), $subject->tombstoneId->value, null,
+                    self::eventData($closed) + ['status' => 'dropped']));
+                ++$dropped;
+            } else {
+                ++$deIdentified;
+            }
+            $erase->execute(['id' => $row['message_id']]);
+        }
+
+        return (new ErasureReport($eraser))->erased('message', $dropped)->deIdentified('message', $deIdentified);
     }
 
     /** Closes a message: erases its sealed part, audits what must be audited, publishes MessageClosed. */

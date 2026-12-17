@@ -173,6 +173,39 @@ final class CommunicationsPgTest extends PgTestCase
         self::assertSame(['sent', $person], [$sent['status'], $sent['recipient_person_id']]);
     }
 
+    /** D68, rule communications.erasure: by PERSON id and by the fingerprints their messages recorded; open ones dropped. */
+    public function testErasingAPersonErasesTheirRecipientsAndDropsTheirOpenMessages(): void
+    {
+        $app = Contexts::service('SILO-COMMS-E');
+        $phones = new FakePersonPhones(new Work(new InMemoryMessageRecords()));
+        $person = Id::generate(IdType::Person)->value;
+        $phones->phones[$person] = '+27821234511';
+        $phones->personas[] = $person;
+        $queue = new MessageQueue(self::work(), new Authorizer(), self::$clock, new PgMessageRecords(), new Sealer(['k1' => str_repeat('s', 32)], 'k1'),
+            str_repeat('f', 32), [$this->sms], [], null, static fn () => $phones);
+        $sms = static fn (array $to): array => ['channel' => 'sms', 'category' => 'operational', 'purpose' => 'order_ready', 'content' => ['text' => 'Ready.']] + $to;
+        $delivered = $queue->send($app, $sms(['recipient_person_id' => $person]), self::key());
+        self::assertSame(1, $queue->deliverDue($app));
+        $byAddress = $queue->send($app, $sms(['recipient' => '+27821234511', 'subject_ref' => null, 'expires_at' => null]), self::key());
+        $queued = $queue->send($app, $sms(['recipient_person_id' => $person]), self::key());
+        $someoneElse = $queue->send($app, $sms(['recipient' => '+27821234522', 'subject_ref' => null, 'expires_at' => null]), self::key());
+
+        $eraser = new \SiloKit\Communications\CommunicationsPersonEraser($queue);
+        $subject = new \SiloKit\Contracts\Identity\ErasureSubject(Id::of(IdType::Person, $person), Id::generate(IdType::Tombstone), 'silo', $app->siloId, [], 'za-popia-2026');
+        $report = self::work()->run($app, static fn ($tx) => $eraser->erase($tx, $subject))->toContract($subject);
+        self::assertSame([['kind' => 'message', 'erased' => 2, 'de_identified' => 1, 'retained' => 0]], $report['records'], 'two open (one by address), one sent');
+        $row = fn (array $m): array => self::$admin->query("SELECT status, recipient_masked, recipient_fingerprint, sealed IS NULL AS unsealed
+            FROM communication_messages WHERE message_id = '{$m['message_id']}'")->fetch(\PDO::FETCH_ASSOC);
+        self::assertSame(['sent', 'erased', 'erased', true], array_values($row($delivered)));
+        self::assertSame(['dropped', 'erased', 'erased', true], array_values($row($byAddress)), 'found by the fingerprint a message to the PERSON recorded');
+        self::assertSame(['dropped', 'erased', 'erased', true], array_values($row($queued)));
+        self::assertSame('queued', $row($someoneElse)['status']);
+        self::assertNotSame('erased', $row($someoneElse)['recipient_fingerprint']);
+        self::assertSame(2, (int) self::$admin->query("SELECT count(*) FROM silokit_outbox_messages WHERE event->>'event_type' = 'MessageClosed'
+            AND event->>'causation_id' = '{$subject->tombstoneId->value}'")->fetchColumn());
+        self::assertSame([['kind' => 'message', 'erased' => 0, 'de_identified' => 0, 'retained' => 0]], self::work()->run($app, static fn ($tx) => $eraser->erase($tx, $subject))->toContract($subject)['records'], 'safe to repeat');
+    }
+
     public function testWhatsAppRoundTripsWithItsConnectionAndALateFailureIsKeptOnce(): void
     {
         $app = Contexts::service('SILO-COMMS-W');
