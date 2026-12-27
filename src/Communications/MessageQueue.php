@@ -460,20 +460,21 @@ final class MessageQueue implements Messages, DeliveryFailures
 
     /**
      * Rule communications.erasure (D68), inside the erasure's unit of work for this Silo. The PERSON's messages are
-     * those naming them (recipient_person_id) and those sent to an address a message to them was sent to (the
-     * fingerprints those messages recorded): by the time a Silo is erased, module-auth has already forgotten the
-     * PERSON's phones (the Hub tombstone is applied first), so no address is looked up. Each gets `erased` as its
+     * those naming them (recipient_person_id), those sent to an address Core gives in the subject (their phones and
+     * recovery email from module-auth: phones erased last), and those sent to an address a message to them was sent
+     * to (the fingerprints those messages recorded; after the final Hub step, a restored Silo has only these). Each gets `erased` as its
      * masked recipient and fingerprint; an open one is closed `dropped` with its sealed part erased and
      * MessageClosed published. Core audits the report (ERASE on the tombstone), so no message is audited on its own.
      * Safe to repeat.
      */
     public function erasePerson(WorkTransaction $tx, ErasureSubject $subject, string $eraser): ErasureReport
     {
+        $given = array_map(fn (Recipient $r): string => $r->fingerprint($this->fingerprintKey), $subject->addresses);
         $q = $tx->connection()->prepare("SELECT message_id, status FROM communication_messages WHERE recipient_fingerprint <> 'erased'
-            AND (recipient_person_id = :p OR recipient_fingerprint IN (SELECT recipient_fingerprint FROM communication_messages
-                 WHERE recipient_person_id = :p2 AND recipient_fingerprint <> 'erased'))
+            AND (recipient_person_id = :p OR recipient_fingerprint = ANY(CAST(:given AS text[])) OR recipient_fingerprint IN (SELECT recipient_fingerprint
+                 FROM communication_messages WHERE recipient_person_id = :p2 AND recipient_fingerprint <> 'erased'))
             ORDER BY message_id FOR UPDATE");
-        $q->execute(['p' => $subject->personId->value, 'p2' => $subject->personId->value]);
+        $q->execute(['p' => $subject->personId->value, 'p2' => $subject->personId->value, 'given' => '{' . implode(',', $given) . '}']);
         $rows = $q->fetchAll(\PDO::FETCH_ASSOC);
         \assert($subject->siloId !== null);
         [$dropped, $deIdentified] = [0, 0];

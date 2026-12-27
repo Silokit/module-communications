@@ -2,6 +2,11 @@
 
 ## Unreleased (0.1.0-dev)
 
+- **Phones erased last (D68, contracts `6bd431b`).** `erasePerson` also matches messages sent to the addresses Core
+  passes in `ErasureSubject::$addresses` (the PERSON's phones and recovery email, from module-auth), fingerprinted
+  with this module's key. This closes most of 744f1ff's limit; what remains is a Silo restored after the final Hub
+  step. 81/81 (PostgreSQL included).
+
 - **PERSON erasure (D68, contracts pinned at `7ddaec7`).** Module 0.2.0, manifest `personal_data: true`;
   `CommunicationsModule` provides `CommunicationsPersonEraser` (Silo scope, rule communications.erasure, through
   `MessageQueue::erasePerson`). A PERSON's messages are those naming them (`recipient_person_id`) and those sent to an
